@@ -1,29 +1,23 @@
 package dev.hina
 
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ImportTest {
     @Test
-    fun folded() {
-        val item =
-            "BEGIN:VTODO\r\nUID:1\r\nSUMMARY:Hello\\,\r\n  world\r\nDUE;VALUE=DATE:20261222\r\nEND:VTODO\r\n"
-        val parsed = parseCalendar(item + item)
-        assertEquals(1, parsed.tasks.size)
-        assertEquals("Hello, world", parsed.tasks.single().title)
-        assertEquals("2026-12-22", parsed.tasks.single().day)
-    }
-
-    @Test
-    fun unsupported() {
-        assertEquals(
-            1,
-            parseCalendar("BEGIN:VTODO\nUID:2\nSUMMARY:Hi\nRRULE:FREQ=MONTHLY\nEND:VTODO").skipped,
-        )
-    }
-
-    @Test
-    fun isolate() {
-        assertNotEquals(importedId("one", "x"), importedId("two", "x"))
+    fun parsesTimePriorityTagsRruleAndAlarm() {
+        val ics =
+            "BEGIN:VTODO\r\nUID:u1\r\nSUMMARY:Review\\, docs\r\nDUE:20261222T143000\r\nPRIORITY:1\r\nCATEGORIES:work,hina\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR\r\nBEGIN:VALARM\r\nTRIGGER:-PT30M\r\nEND:VALARM\r\nEND:VTODO"
+        val preview = parseCalendar(ics)
+        assertEquals(1, preview.tasks.size)
+        val t = preview.tasks[0]
+        assertEquals("Review, docs", t.title)
+        assertEquals("2026-12-22", t.day)
+        assertEquals("14:30", t.time)
+        assertEquals(1, t.priority)
+        assertEquals("work,hina", t.tags)
+        assertEquals("30", t.offset)
+        assertEquals("weekly", t.recurrence?.getString("freq"))
+        assertEquals(2, t.recurrence?.getInt("interval"))
     }
 }

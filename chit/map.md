@@ -1,3 +1,7 @@
-- MainActivity.kt hosts Compose navigation, account and task forms. Store.kt serializes encrypted SQLite profiles, pending edits, sessions and scheduled WorkManager jobs.
-- Images.kt integrates the Android picker, full-resolution camera capture and private image endpoints. CalendarImport.kt parses the supported VTODO subset.
-- DirectSync.kt runs optional authenticated foreground long polling with a user-visible stop action. Repeats.kt contains calendar arithmetic for local tasks.
+- `MainActivity.kt` hosts adaptive Compose navigation (phone drawer / tablet permanent sidebar), inline capture, full task editor (Markdown preview, recurrence, comments, tags, colors, links), project form with emoji picker, Share menu handling, and Settings (theme, language, push transport, domain migration, sessions, API/MCP tokens).
+- `Store.kt` owns AndroidKeyStore-encrypted SQLite profiles, pending edits, delta sync reconciliation, domain-change identity verification, WorkManager sync/reminders with notification actions, and integration/session APIs.
+- `Push.kt` implements Firebase Cloud Messaging (`HinaFirebaseService`), UnifiedPush/ntfy (`HinaUnifiedPushReceiver`), and runtime transport switching (`PushManager`).
+- `DirectSync.kt` runs optional authenticated foreground long polling with a user-visible Stop action.
+- `HinaWidgetProvider.kt` and `NotificationActionReceiver.kt` provide the Today home-screen widget and one-tap completion from notifications.
+- `Images.kt` integrates the Android picker, full-resolution camera capture, and private image endpoints.
+- `Repeats.kt` and `CalendarImport.kt` implement full recurrence arithmetic and VTODO/RRULE/VALARM import verified against `docs/examples.json`.

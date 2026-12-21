@@ -1,0 +1,77 @@
+package dev.hina
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.widget.RemoteViews
+import java.time.LocalDate
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+class HinaWidgetProvider : AppWidgetProvider() {
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray,
+    ) {
+        val pending = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val state = Store(context.applicationContext).load()
+                val today = LocalDate.now().toString()
+                val due =
+                    state
+                        .rows("tasks")
+                        .filter { t ->
+                            !t.optBoolean("deleted") &&
+                                !t.optBoolean("done") &&
+                                t.optString("day").let { it.isNotEmpty() && it <= today }
+                        }
+                        .sortedWith(compareBy({ it.optString("day") }, { it.optInt("priority", 4) }))
+                val summary =
+                    if (due.isEmpty()) text("No tasks for today|На сегодня задач нет")
+                    else
+                        due.take(6).joinToString("\n") { t ->
+                            val mark = if (t.optString("day") < today) "!" else "•"
+                            "$mark ${t.optString("title")}"
+                        }
+                val openIntent =
+                    PendingIntent.getActivity(
+                        context,
+                        0,
+                        Intent(context, MainActivity::class.java),
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                    )
+                for (id in appWidgetIds) {
+                    val views = RemoteViews(context.packageName, R.layout.hina_widget)
+                    views.setTextViewText(R.id.widget_title, "Hina · ${text("Today|Сегодня")} (${due.size})")
+                    views.setTextViewText(R.id.widget_body, summary)
+                    views.setOnClickPendingIntent(R.id.widget_root, openIntent)
+                    appWidgetManager.updateAppWidget(id, views)
+                }
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    companion object {
+        fun refreshAll(context: Context) {
+            val mgr = AppWidgetManager.getInstance(context)
+            val ids = mgr.getAppWidgetIds(ComponentName(context, HinaWidgetProvider::class.java))
+            if (ids.isNotEmpty()) {
+                val intent =
+                    Intent(context, HinaWidgetProvider::class.java).apply {
+                        action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+                    }
+                context.sendBroadcast(intent)
+            }
+        }
+    }
+}

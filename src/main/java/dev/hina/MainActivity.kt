@@ -1,5 +1,8 @@
 package dev.hina
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -18,6 +21,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
@@ -30,27 +34,77 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 
+object UiLang {
+    @Volatile var pref: String = "auto"
+}
+
 class MainActivity : ComponentActivity() {
+    private val sharedDraft = mutableStateOf<Pair<String, String>?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         planSync(this)
+        handleShareIntent(intent)
         if (android.os.Build.VERSION.SDK_INT >= 33)
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 10)
+        val prefs = getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
+        UiLang.pref = prefs.getString("lang", "auto") ?: "auto"
         setContent {
-            val dark = isSystemInDarkTheme()
+            var themePref by remember { mutableStateOf(prefs.getString("theme", "auto") ?: "auto") }
+            var langPref by remember { mutableStateOf(UiLang.pref) }
+            val dark =
+                when (themePref) {
+                    "dark" -> true
+                    "light" -> false
+                    else -> isSystemInDarkTheme()
+                }
             MaterialTheme(
                 colorScheme =
-                    if (dark) darkColorScheme(primary = Color(0xffbeb5ff))
+                    if (dark)
+                        darkColorScheme(
+                            primary = Color(0xff9585ff),
+                            background = Color(0xff161822),
+                            surface = Color(0xff1f2230),
+                        )
                     else
                         lightColorScheme(
-                            primary = Color(0xff5846bd),
-                            background = Color(0xfff8f8fc),
+                            primary = Color(0xff5947ba),
+                            background = Color(0xfff6f6fb),
                             surface = Color.White,
                         )
             ) {
-                Planner()
+                Planner(
+                    sharedText = sharedDraft.value,
+                    onConsumeShare = { sharedDraft.value = null },
+                    themePref = themePref,
+                    onThemeChange = {
+                        themePref = it
+                        prefs.edit().putString("theme", it).apply()
+                    },
+                    langPref = langPref,
+                    onLangChange = {
+                        langPref = it
+                        UiLang.pref = it
+                        prefs.edit().putString("lang", it).apply()
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty().trim()
+            val body = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
+            if (subject.isNotEmpty() || body.isNotEmpty()) {
+                sharedDraft.value = subject to body
             }
         }
     }
@@ -59,26 +113,63 @@ class MainActivity : ComponentActivity() {
 private fun String.realDate() = runCatching { LocalDate.parse(this) }.getOrNull()
 
 private val tabs = listOf("inbox", "today", "tomorrow", "next", "recurring", "completed", "trash")
+private val weekdays = listOf("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+private val colorSwatches =
+    listOf("", "#e53935", "#fb8c00", "#fdd835", "#43a047", "#00897b", "#1e88e5", "#5947ba", "#d81b60")
+
+private val emojiCatalog =
+    mapOf(
+        "😀" to listOf("😀", "😎", "🥳", "🤔", "😴", "❤️", "🔥", "✨", "🎉", "💡", "🧠", "⚡"),
+        "🏠" to listOf("🏠", "🛋️", "🍳", "🛁", "🪴", "🧹", "🛏️", "🚗", "✈️", "🗺️", "🏖️", "🏔️"),
+        "💻" to listOf("💻", "📱", "🖥️", "⚙️", "🔧", "🛠️", "📦", "📁", "📂", "📝", "📚", "🔒"),
+        "🛒" to listOf("🛒", "🍎", "🍕", "☕", "🎁", "💰", "💳", "🧾", "🏥", "💊", "🏋️", "🎯"),
+        "🌿" to listOf("🌿", "🌸", "🌞", "🌙", "⭐", "🐶", "🐱", "🎵", "🎨", "📷", "🎬", "🏁"),
+    )
 
 fun text(s: String): String {
     val parts = s.split('|')
-    return if (Locale.getDefault().language == "ru") parts.last() else parts.first()
+    val ru =
+        when (UiLang.pref) {
+            "ru" -> true
+            "en" -> false
+            else -> Locale.getDefault().language == "ru"
+        }
+    return if (ru) parts.last() else parts.first()
 }
 
 private fun label(s: String) =
     text(
         when (s) {
-            "inbox" -> "Inbox|Входящие"
-            "today" -> "Today|Сегодня"
-            "tomorrow" -> "Tomorrow|Завтра"
-            "next" -> "Next|Далее"
-            "recurring" -> "Recurring|Повторяющиеся"
-            "completed" -> "Completed|Выполнено"
-            "trash" -> "Trash|Корзина"
+            "inbox" -> "📥 Inbox|📥 Входящие"
+            "today" -> "☀️ Today|☀️ Сегодня"
+            "tomorrow" -> "🌙 Tomorrow|🌙 Завтра"
+            "next" -> "📆 Next|📆 Далее"
+            "recurring" -> "🔁 Recurring|🔁 Повторяющиеся"
+            "completed" -> "✅ Completed|✅ Выполнено"
+            "trash" -> "🗑 Trash|🗑 Корзина"
             "date" -> "By date|По дате"
             else -> s
         }
     )
+
+private fun parseColorHex(hex: String): Color? =
+    if (hex.length == 7 && hex.startsWith('#')) {
+        runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrNull()
+    } else null
+
+private fun taskTags(t: JSONObject): List<String> {
+    val arr = t.optJSONArray("tags")
+    if (arr != null) {
+        return (0 until arr.length()).mapNotNull { arr.optString(it).trim().ifEmpty { null } }
+    }
+    return t.optString("tags")
+        .split(',', ';')
+        .map { it.trim().removePrefix("#") }
+        .filter { it.isNotEmpty() }
+}
+
+private fun initials(name: String): String =
+    name.filter { !it.isWhitespace() }.take(2).uppercase().ifEmpty { "?" }
 
 @Composable
 private fun Field(
@@ -97,7 +188,7 @@ private fun Field(
         minLines = lines,
         visualTransformation =
             if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        shape = RoundedCornerShape(15.dp),
+        shape = RoundedCornerShape(14.dp),
     )
 }
 
@@ -111,26 +202,55 @@ private fun Strip(content: @Composable RowScope.() -> Unit) {
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Planner() {
+private fun Planner(
+    sharedText: Pair<String, String>?,
+    onConsumeShare: () -> Unit,
+    themePref: String,
+    onThemeChange: (String) -> Unit,
+    langPref: String,
+    onLangChange: (String) -> Unit,
+) {
     val ctx = LocalContext.current.applicationContext
+    val actCtx = LocalContext.current
     val store = remember { Store(ctx) }
     val scope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val isTablet = LocalConfiguration.current.screenWidthDp >= 720
     var state by remember { mutableStateOf(JSONObject()) }
     var screen by remember { mutableStateOf("list") }
     var view by remember { mutableStateOf("today") }
     var query by remember { mutableStateOf("") }
+    var quickTitle by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf(JSONObject()) }
     var status by remember { mutableStateOf("") }
+    var infoBanner by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var today by remember { mutableStateOf(LocalDate.now()) }
+    val collapsed = remember { mutableStateMapOf<String, Boolean>() }
     val profile = state.optString("id")
     val online = profile.isNotEmpty() && profile != "local"
     val projects = state.rows("projects")
     val tasks = state.rows("tasks")
-    fun bound(name: String) =
-        projects.firstOrNull { it.optString("name") == name }?.optString("id").orEmpty()
+
+    fun bound(name: String): String {
+        val prefKey = if (name == "inbox") "inboxProject" else "dateProject"
+        val boundPref = state.optJSONObject("preferences")?.optString(prefKey).orEmpty()
+        if (boundPref.isNotEmpty() && projects.any { it.optString("id") == boundPref }) {
+            return boundPref
+        }
+        return projects.firstOrNull { it.optString("name") == name }?.optString("id").orEmpty()
+    }
+
+    fun isHidden(p: JSONObject): Boolean {
+        val id = p.optString("id")
+        val n = p.optString("name")
+        return n in setOf("inbox", "date") || id == bound("inbox") || id == bound("date")
+    }
+
     val current = projects.find { it.optString("id") == view && view !in tabs }
+
     fun refresh() {
         if (busy) return
         busy = true
@@ -144,41 +264,41 @@ private fun Planner() {
                 status = ""
             } catch (e: Exception) {
                 status =
-                    if (e.message == "HTTP 401")
-                        text("Session expired. Sign in again.|Сессия истекла. Войди снова.")
-                    else if (e.message == "HTTP 409")
-                        text("Conflict · local draft kept|Конфликт · локальная версия сохранена")
-                    else
-                        text("Offline · retry|Нет связи · повторить") +
-                            " " +
-                            (e.message?.takeIf { it.startsWith("HTTP") } ?: "")
+                    when (e.message) {
+                        "HTTP 401" -> text("Session expired. Sign in again.|Сессия истекла. Войди снова.")
+                        "HTTP 409" -> text("Conflict · local draft kept|Конфликт · локальная версия сохранена")
+                        else -> text("Offline · retry|Нет связи · повторить") + " " + (e.message?.takeIf { it.startsWith("HTTP") } ?: "")
+                    }
             } finally {
                 busy = false
             }
         }
     }
-    fun runEdit(action: suspend () -> JSONObject) {
+
+    fun runEdit(closeScreen: Boolean = true, action: suspend () -> JSONObject) {
         scope.launch {
             try {
                 state = withContext(Dispatchers.IO) { action() }
-                screen = "list"
+                if (closeScreen) screen = "list"
                 status = ""
                 if (state.optString("id") != "local") refresh()
             } catch (e: Exception) {
                 status =
-                    e.message?.takeIf { it.startsWith("HTTP") }
+                    e.message?.takeIf { it.startsWith("HTTP") || it.startsWith("HINA-") }
                         ?: text("Check input or connection|Проверь данные и подключение")
             }
         }
     }
-    fun save(b: JSONObject) {
+
+    fun save(b: JSONObject, closeScreen: Boolean = true) {
         val item = b.copyJson()
         val p = item.optString("project")
         val dated = item.optString("day").isNotBlank()
         if (p == bound("inbox") && dated) item.put("project", bound("date"))
         if (p == bound("date") && !dated) item.put("project", bound("inbox"))
-        runEdit { store.edit(profile, item).also { schedule(ctx, profile, item) } }
+        runEdit(closeScreen) { store.edit(profile, item).also { schedule(ctx, profile, item) } }
     }
+
     LaunchedEffect(Unit) {
         state = withContext(Dispatchers.IO) { store.load() }
         while (true) {
@@ -187,10 +307,30 @@ private fun Planner() {
             delay(30000)
         }
     }
+
+    // Handle Android Share menu (ACTION_SEND)
+    LaunchedEffect(sharedText, profile) {
+        if (sharedText != null && profile.isNotEmpty() && bound("inbox").isNotEmpty()) {
+            val (subject, body) = sharedText
+            val isUrl = body.startsWith("http://") || body.startsWith("https://")
+            draft =
+                JSONObject()
+                    .put("id", uuid())
+                    .put("title", if (subject.isNotEmpty()) subject else body.take(120))
+                    .put("url", if (isUrl) body else "")
+                    .put("description", if (!isUrl && subject.isNotEmpty()) body else "")
+                    .put("project", bound("inbox"))
+                    .put("priority", 4)
+            screen = "edit"
+            onConsumeShare()
+        }
+    }
+
     BackHandler(enabled = screen != "list") {
         screen = "list"
         status = ""
     }
+
     var preview by remember { mutableStateOf<Preview?>(null) }
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -200,33 +340,32 @@ private fun Planner() {
                         preview =
                             withContext(Dispatchers.IO) {
                                 require(uri.scheme == "content")
-                                ctx.contentResolver.openInputStream(uri)!!.bufferedReader().use { r
-                                    ->
+                                ctx.contentResolver.openInputStream(uri)!!.bufferedReader().use { r ->
                                     val b = StringBuilder()
                                     val buffer = CharArray(4096)
                                     while (true) {
                                         val n = r.read(buffer)
                                         if (n < 0) break
                                         b.append(buffer, 0, n)
-                                        require(b.length <= 2000000)
+                                        require(b.length <= 4_000_000)
                                     }
                                     parseCalendar(b.toString())
                                 }
                             }
                     } catch (e: Exception) {
-                        status = text("Cannot import this file|Не удалось импортировать файл")
+                        status = text("HINA-MOB05 Cannot import this file|HINA-MOB05 Не удалось импортировать файл")
                     }
                 }
         }
+
     preview?.let { p ->
         AlertDialog(
             onDismissRequest = { preview = null },
             title = { Text("ICS · " + p.tasks.size) },
             text = {
                 Text(
-                    text(
-                        "Only dates, titles, descriptions, URLs, completion and simple daily repeats will be imported. Times and alarms are omitted. Skipped items|Импортируются даты, названия, описания, ссылки, выполнение и простые ежедневные повторы. Время и напоминания пропускаются. Пропущено записей"
-                    ) + " " + p.skipped
+                    text("Ready to import tasks (skipped)|Готово к импорту задач (пропущено)") +
+                        ": ${p.tasks.size} (${p.skipped})"
                 )
             },
             confirmButton = {
@@ -235,323 +374,612 @@ private fun Planner() {
                         preview = null
                         runEdit { store.importCalendar(profile, p.tasks) }
                     }
-                ) {
-                    Text(text("Import|Импортировать"))
-                }
+                ) { Text(text("Import|Импортировать")) }
             },
             dismissButton = {
                 TextButton(onClick = { preview = null }) { Text(text("Cancel|Отмена")) }
             },
         )
     }
+
+    fun matchesView(t: JSONObject, target: String): Boolean {
+        val day = t.optString("day")
+        val done = t.optBoolean("done")
+        if (t.optBoolean("deleted")) return target == "trash"
+        if (target.startsWith("tag:")) {
+            if (done) return false
+            val want = target.removePrefix("tag:")
+            return taskTags(t).any { it.equals(want, true) }
+        }
+        if (done) {
+            if (target == "completed") return true
+            if (t.optBoolean("daily")) return false
+            val proj = projects.find { it.optString("id") == target }
+            return proj != null &&
+                t.optString("project") == target &&
+                (proj.optBoolean("shared") || proj.optBoolean("showCompleted"))
+        }
+        return when (target) {
+            "inbox" -> t.optString("project") == bound("inbox")
+            "today" -> day.isNotEmpty() && day <= today.toString()
+            "tomorrow" -> day == today.plusDays(1).toString()
+            "next" -> day.isNotEmpty() && day > today.toString()
+            "recurring" -> t.optBoolean("daily")
+            "completed", "trash" -> false
+            else -> t.optString("project") == target
+        }
+    }
+
+    val sortMode = state.optJSONObject("preferences")?.optString("sortMode", "manual") ?: "manual"
     val selected =
         tasks
             .filter { t ->
-                val day = t.optString("day")
-                val done = t.optBoolean("done")
-                val match =
-                    when {
-                        view == "trash" -> t.optBoolean("deleted")
-                        t.optBoolean("deleted") -> false
-                        query.isNotBlank() ->
-                            listOf("title", "description", "tags").any {
-                                t.optString(it).contains(query, true)
-                            }
-                        view == "completed" -> done
-                        done ->
-                            current?.optBoolean("shared") == true &&
-                                t.optString("project") == view &&
-                                !t.optBoolean("daily")
-                        view == "inbox" -> t.optString("project") == bound("inbox")
-                        view == "today" -> day != "" && day <= today.toString()
-                        view == "tomorrow" -> day == today.plusDays(1).toString()
-                        view == "next" -> day > today.toString()
-                        view == "recurring" -> t.optBoolean("daily")
-                        else -> t.optString("project") == view
-                    }
-                match
-            }
-            .sortedWith(compareBy({ it.optString("day") }, { it.optInt("priority", 4) }))
-    Scaffold(
-        floatingActionButton = {
-            if (screen == "list" && bound("inbox") != "")
-                FloatingActionButton(
-                    onClick = {
-                        val d =
-                            when (view) {
-                                "today" -> today.toString()
-                                "tomorrow",
-                                "next" -> today.plusDays(1).toString()
-                                else -> ""
-                            }
-                        draft =
-                            JSONObject()
-                                .put("id", uuid())
-                                .put("day", d)
-                                .put(
-                                    "project",
-                                    current?.getString("id")
-                                        ?: bound(if (d == "") "inbox" else "date"),
-                                )
-                        screen = "edit"
-                    },
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    shape = CircleShape,
-                ) {
-                    Text("+", fontSize = 30.sp)
-                }
-        }
-    ) { pad ->
-        Column(Modifier.padding(pad).imePadding().padding(horizontal = 18.dp).fillMaxSize()) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (screen == "list") "Hina" else "‹  Hina",
-                    Modifier.clickable {
-                            screen = "list"
-                            status = ""
+                if (query.isNotBlank()) {
+                    !t.optBoolean("deleted") &&
+                        listOf("title", "description", "tags").any {
+                            t.optString(it).contains(query, true)
                         }
-                        .padding(vertical = 14.dp),
+                } else matchesView(t, view)
+            }
+            .let { list ->
+                when (sortMode) {
+                    "priority" -> list.sortedWith(compareBy({ it.optInt("priority", 4) }, { it.optString("day") }))
+                    "title" -> list.sortedBy { it.optString("title").lowercase() }
+                    "date" -> list.sortedWith(compareBy({ it.optString("day") }, { it.optInt("priority", 4) }))
+                    else -> list.sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("day") }))
+                }
+            }
+
+    val tagCounts =
+        remember(tasks) {
+            val m = sortedMapOf<String, Int>()
+            tasks.forEach { t ->
+                if (!t.optBoolean("deleted") && !t.optBoolean("done")) {
+                    taskTags(t).forEach { tg -> m[tg] = (m[tg] ?: 0) + 1 }
+                }
+            }
+            m
+        }
+
+    val drawerContent: @Composable () -> Unit = {
+        ModalDrawerSheet(Modifier.width(280.dp)) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+                Text(
+                    "Hina",
+                    fontSize = 24.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
-                    fontSize = 20.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 )
-                Spacer(Modifier.weight(1f))
-                if (online)
-                    TextButton(onClick = { refresh() }, enabled = !busy) {
-                        Text(if (busy) "…" else "↻  " + state.rows("pending").size)
-                    }
-                TextButton(onClick = { screen = "account" }) {
-                    Text(state.optString("login", text("Connect|Подключить")))
-                }
-            }
-            state.rows("drafts").firstOrNull()?.let { task ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text("Conflict · draft|Конфликт · черновик") +
-                            " " +
-                            task.optString("title"),
-                        Modifier.weight(1f),
-                        maxLines = 2,
-                    )
-                    TextButton(
-                        onClick = { runEdit { store.keepCopy(profile, task.getString("id")) } }
-                    ) {
-                        Text(text("Save private copy|Сохранить личную копию"))
-                    }
-                }
-            }
-            if (status != "")
-                Text(
-                    status,
-                    Modifier.clickable { refresh() },
-                    color = MaterialTheme.colorScheme.error,
-                )
-            when (screen) {
-                "account" ->
-                    Account(
-                        online,
-                        { runEdit { store.local() } },
-                        { runEdit { store.logout() } },
-                        { host, c -> runEdit { store.login(host, c) } },
-                    )
-                "project" -> {
-                    var icon by remember { mutableStateOf("📂") }
-                    var name by remember { mutableStateOf("") }
-                    Field("Emoji|Эмодзи", icon) { icon = it }
-                    Field("Project|Проект", name) { name = it }
-                    Button(
-                        enabled = name.isNotBlank() && name.trim() !in listOf("inbox", "date"),
+                tabs.forEach { item ->
+                    val cnt = tasks.count { matchesView(it, item) }
+                    NavigationDrawerItem(
+                        label = { Text(label(item)) },
+                        badge = { if (cnt > 0 && item != "completed") Text(cnt.toString()) },
+                        selected = screen == "list" && view == item,
                         onClick = {
-                            val p =
+                            view = item
+                            query = ""
+                            screen = "list"
+                            scope.launch { drawerState.close() }
+                        },
+                    )
+                }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                Text(
+                    text("PROJECTS|ПРОЕКТЫ"),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+                val visibleProjects = projects.filterNot(::isHidden)
+                val topProjects = visibleProjects.filter { it.optString("parent").isBlank() }
+                topProjects.forEach { p ->
+                    val pid = p.getString("id")
+                    val children = visibleProjects.filter { it.optString("parent") == pid }
+                    val isCollapsed = collapsed[pid] == true
+                    val cnt = tasks.count { matchesView(it, pid) }
+                    NavigationDrawerItem(
+                        label = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (children.isNotEmpty()) {
+                                    Text(
+                                        if (isCollapsed) "▸ " else "▾ ",
+                                        Modifier.clickable { collapsed[pid] = !isCollapsed },
+                                    )
+                                }
+                                Text("${p.optString("icon")} ${p.optString("name")}")
+                            }
+                        },
+                        badge = { if (cnt > 0) Text(cnt.toString()) },
+                        selected = screen == "list" && view == pid,
+                        onClick = {
+                            view = pid
+                            query = ""
+                            screen = "list"
+                            scope.launch { drawerState.close() }
+                        },
+                    )
+                    if (!isCollapsed) {
+                        children.forEach { ch ->
+                            val cid = ch.getString("id")
+                            val ccnt = tasks.count { matchesView(it, cid) }
+                            NavigationDrawerItem(
+                                label = { Text("    ${ch.optString("icon")} ${ch.optString("name")}") },
+                                badge = { if (ccnt > 0) Text(ccnt.toString()) },
+                                selected = screen == "list" && view == cid,
+                                onClick = {
+                                    view = cid
+                                    query = ""
+                                    screen = "list"
+                                    scope.launch { drawerState.close() }
+                                },
+                            )
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        draft = JSONObject().put("icon", "📂").put("color", "")
+                        screen = "project"
+                        scope.launch { drawerState.close() }
+                    }
+                ) { Text(text("+ New project|+ Новый проект")) }
+                if (tagCounts.isNotEmpty()) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    Text(
+                        text("TAGS|ТЕГИ"),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                    tagCounts.forEach { (tg, cnt) ->
+                        val key = "tag:$tg"
+                        NavigationDrawerItem(
+                            label = { Text("#$tg") },
+                            badge = { Text(cnt.toString()) },
+                            selected = screen == "list" && view == key,
+                            onClick = {
+                                view = key
+                                query = ""
+                                screen = "list"
+                                scope.launch { drawerState.close() }
+                            },
+                        )
+                    }
+                }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                NavigationDrawerItem(
+                    label = { Text(text("⚙ Settings|⚙ Настройки")) },
+                    selected = screen == "settings",
+                    onClick = {
+                        screen = "settings"
+                        scope.launch { drawerState.close() }
+                    },
+                )
+            }
+        }
+    }
+
+    val mainScaffold: @Composable () -> Unit = {
+        Scaffold(
+            floatingActionButton = {
+                if (screen == "list" && bound("inbox").isNotEmpty())
+                    FloatingActionButton(
+                        onClick = {
+                            val d =
+                                when (view) {
+                                    "today" -> today.toString()
+                                    "tomorrow", "next" -> today.plusDays(1).toString()
+                                    else -> ""
+                                }
+                            draft =
                                 JSONObject()
                                     .put("id", uuid())
-                                    .put("name", name.trim())
-                                    .put("icon", icon)
-                            if (current != null) p.put("parent", view)
-                            runEdit { store.edit(profile, p, true) }
+                                    .put("day", d)
+                                    .put("priority", 4)
+                                    .put(
+                                        "project",
+                                        current?.getString("id")
+                                            ?: bound(if (d == "") "inbox" else "date"),
+                                    )
+                            if (view.startsWith("tag:")) {
+                                draft.put("tags", view.removePrefix("tag:"))
+                            }
+                            screen = "edit"
                         },
-                    ) {
-                        Text(
-                            text(
-                                if (current == null) "Create|Создать"
-                                else "Create subproject|Создать подпроект"
-                            )
-                        )
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        shape = CircleShape,
+                    ) { Text("+", fontSize = 28.sp) }
+            }
+        ) { pad ->
+            Column(Modifier.padding(pad).imePadding().padding(horizontal = 14.dp).fillMaxSize()) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (!isTablet && screen == "list") {
+                        TextButton(onClick = { scope.launch { drawerState.open() } }) {
+                            Text("☰", fontSize = 22.sp)
+                        }
+                    }
+                    Text(
+                        if (screen == "list") "Hina" else "‹  " + text("Back|Назад"),
+                        Modifier.clickable {
+                                screen = "list"
+                                status = ""
+                            }
+                            .padding(vertical = 12.dp),
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 20.sp,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    if (online)
+                        TextButton(onClick = { refresh() }, enabled = !busy) {
+                            Text(if (busy) "…" else "↻ " + state.rows("pending").size)
+                        }
+                    TextButton(onClick = { screen = "settings" }) {
+                        Text(state.optString("login", text("Settings|Настройки")))
                     }
                 }
-                "share" -> {
-                    var login by remember { mutableStateOf("") }
-                    Field("Member login|Логин участника", login) { login = it }
-                    Button(
-                        onClick = {
-                            runEdit {
-                                store.share(profile, view, login)
-                                store.load()
-                            }
-                        }
-                    ) {
-                        Text(text("Share entire project|Открыть доступ ко всему проекту"))
-                    }
-                }
-                "edit" -> Edit(state, draft, projects, ::save)
-                else -> {
-                    Strip {
-                        tabs.forEach { item ->
-                            FilterChip(
-                                view == item,
-                                {
-                                    view = item
-                                    query = ""
-                                },
-                                { Text(label(item)) },
-                            )
-                        }
-                    }
-                    Strip {
-                        projects
-                            .filter { it.optString("name") !in listOf("inbox", "date") }
-                            .forEach { p ->
-                                val id = p.getString("id")
-                                AssistChip(
-                                    {
-                                        view = id
-                                        query = ""
-                                    },
-                                    { Text(p.optString("icon") + " " + p.getString("name")) },
-                                )
-                            }
-                        TextButton(onClick = { screen = "project" }) {
-                            Text(text("+ Project|+ Проект"))
-                        }
-                        TextButton(onClick = { picker.launch(arrayOf("*/*")) }) { Text("ICS") }
-                        if (online && current != null)
-                            TextButton(onClick = { screen = "share" }) {
-                                Text(text("Share|Поделиться"))
-                            }
-                    }
+                state.rows("drafts").firstOrNull()?.let { task ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            current?.optString("name") ?: label(view),
+                            text("Conflict · draft|Конфликт · черновик") + " " + task.optString("title"),
                             Modifier.weight(1f),
-                            fontSize = 32.sp,
-                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
                         )
-                        Text(selected.size.toString(), color = MaterialTheme.colorScheme.primary)
+                        TextButton(onClick = { runEdit { store.keepCopy(profile, task.getString("id")) } }) {
+                            Text(text("Save copy|Сохранить копию"))
+                        }
                     }
-                    Field("Search all tasks|Поиск по задачам", query) { query = it }
-                    Spacer(Modifier.height(12.dp))
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        contentPadding = PaddingValues(bottom = 96.dp),
+                }
+                if (infoBanner.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                     ) {
-                        if (selected.isEmpty())
-                            item {
-                                Text(
-                                    text("No tasks|Нет задач"),
-                                    Modifier.padding(vertical = 32.dp),
-                                    color = MaterialTheme.colorScheme.outline,
-                                )
-                            }
-                        items(selected, key = { it.getString("id") }) { t ->
-                            val day = t.optString("day")
-                            val late = day != "" && day < today.toString() && !t.optBoolean("done")
-                            if (
-                                view == "today" &&
-                                    query == "" &&
-                                    selected.firstOrNull {
-                                        (it.optString("day") < today.toString()) == late
-                                    } == t
-                            )
-                                Text(
-                                    if (late) text("Overdue|Просроченные") else label("today"),
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(vertical = 8.dp),
-                                )
-                            val done = t.optBoolean("done")
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                modifier =
-                                    Modifier.fillMaxWidth().clickable {
-                                        draft = t
-                                        screen = "edit"
-                                    },
-                            ) {
-                                Row(
-                                    Modifier.padding(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(
-                                        done,
-                                        { save(t.copyJson().put("done", it)) },
-                                        enabled =
-                                            view != "trash" && !(done && t.optBoolean("daily")),
-                                        colors =
-                                            CheckboxDefaults.colors(
-                                                uncheckedColor =
-                                                    when (t.optInt("priority")) {
-                                                        1 -> Color.Red
-                                                        2 -> Color(0xffec9031)
-                                                        3 -> Color(0xff3973ba)
-                                                        else -> MaterialTheme.colorScheme.outline
-                                                    }
-                                            ),
-                                    )
-                                    Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                                        Text(
-                                            t.optString("title"),
-                                            color =
-                                                if (done && t.has("byName"))
-                                                    listOf(
-                                                        Color(0xff9372df),
-                                                        Color(0xffcd6d40),
-                                                        Color(0xff368b7a),
-                                                        Color(0xff527dbb),
-                                                    )[t.optString("byName").hashCode().and(3)]
-                                                else MaterialTheme.colorScheme.onSurface,
-                                            fontWeight = FontWeight.Medium,
-                                            textDecoration =
-                                                if (done) TextDecoration.LineThrough else null,
+                        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(infoBanner, Modifier.weight(1f), fontSize = 13.sp)
+                            TextButton(onClick = { infoBanner = "" }) { Text("×") }
+                        }
+                    }
+                }
+                if (status.isNotEmpty()) {
+                    Text(
+                        status,
+                        Modifier.clickable { refresh() }.padding(bottom = 6.dp),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
+                when (screen) {
+                    "settings" ->
+                        SettingsScreen(
+                            store = store,
+                            state = state,
+                            online = online,
+                            themePref = themePref,
+                            onThemeChange = onThemeChange,
+                            langPref = langPref,
+                            onLangChange = onLangChange,
+                            onInfo = { infoBanner = it },
+                            onError = { status = it },
+                            onImportIcs = { picker.launch(arrayOf("*/*")) },
+                            onLocal = { runEdit { store.local() } },
+                            onLogout = { runEdit { store.logout() } },
+                            onLogin = { host, c ->
+                                runEdit {
+                                    val res = store.login(host, c)
+                                    res.optJSONArray("lastRecoveryCodes")?.let { arr ->
+                                        val codes = (0 until arr.length()).map { arr.getString(it) }
+                                        infoBanner =
+                                            text("Save recovery codes:|Сохрани резервные коды:") +
+                                                " " + codes.joinToString("  ")
+                                    }
+                                    res
+                                }
+                            },
+                            onDomainChanged = { updated ->
+                                state = updated
+                                infoBanner = text("Server domain verified & updated|Домен сервера проверен и обновлён")
+                            },
+                            onPrefsUpdated = { updated -> state = updated },
+                        )
+                    "project", "edit_project" ->
+                        ProjectForm(
+                            initial = draft,
+                            isEdit = screen == "edit_project",
+                            parentId = if (screen == "project") current?.optString("id") else null,
+                            onSave = { name, icon, color ->
+                                if (screen == "edit_project") {
+                                    val pid = draft.getString("id")
+                                    runEdit {
+                                        store.patchProject(
+                                            pid,
+                                            JSONObject().put("name", name).put("icon", icon).put("color", color),
                                         )
-                                        val name =
-                                            projects
-                                                .find { it["id"] == t["project"] }
-                                                ?.optString("name")
-                                                .orEmpty()
-                                        val count =
-                                            if (late && t.optBoolean("daily"))
-                                                " ×" +
-                                                    missed(
-                                                        LocalDate.parse(day),
-                                                        today,
-                                                        t.optString("repeat"),
-                                                        t.optInt(
-                                                            "anchorDay",
-                                                            LocalDate.parse(day).dayOfMonth,
-                                                        ),
-                                                    )
-                                            else ""
-                                        val sub =
-                                            listOf(
-                                                    if (done) t.optString("byName", "") else "",
-                                                    day + count,
-                                                    t.optString("time"),
-                                                    name
-                                                        .takeUnless {
-                                                            it == "date" || it == "inbox"
-                                                        }
-                                                        .orEmpty(),
+                                    }
+                                } else {
+                                    val p =
+                                        JSONObject()
+                                            .put("id", uuid())
+                                            .put("name", name)
+                                            .put("icon", icon)
+                                            .put("color", color)
+                                    if (current != null) p.put("parent", view)
+                                    runEdit { store.edit(profile, p, true) }
+                                }
+                            },
+                        )
+                    "share" -> {
+                        var login by remember { mutableStateOf("") }
+                        Field("Member login|Логин участника", login) { login = it }
+                        Button(
+                            onClick = {
+                                runEdit {
+                                    store.share(profile, view, login)
+                                    store.load()
+                                }
+                            }
+                        ) { Text(text("Share entire project|Открыть доступ ко всему проекту")) }
+                    }
+                    "edit" ->
+                        EditTask(
+                            state = state,
+                            t = draft,
+                            projects = projects,
+                            onOpenUri = { uri ->
+                                runCatching {
+                                    actCtx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
+                                }.onFailure {
+                                    status = "HINA-MOB07 " + text("Cannot open link|Не удалось открыть ссылку")
+                                }
+                            },
+                            save = { save(it) },
+                        )
+                    else -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                current?.let { "${it.optString("icon")} ${it.optString("name")}" }
+                                    ?: if (view.startsWith("tag:")) "#${view.removePrefix("tag:")}" else label(view),
+                                Modifier.weight(1f),
+                                fontSize = 26.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(selected.size.toString(), color = MaterialTheme.colorScheme.primary)
+                        }
+                        Strip {
+                            val nextSort =
+                                when (sortMode) {
+                                    "manual" -> "date"
+                                    "date" -> "priority"
+                                    "priority" -> "title"
+                                    else -> "manual"
+                                }
+                            AssistChip(
+                                onClick = {
+                                    runEdit(false) {
+                                        store.patchPreferences(JSONObject().put("sortMode", nextSort))
+                                    }
+                                },
+                                label = { Text(text("Sort|Сортировка") + ": $sortMode") },
+                            )
+                            if (current != null) {
+                                if (!current.optBoolean("shared")) {
+                                    val showDone = current.optBoolean("showCompleted")
+                                    FilterChip(
+                                        selected = showDone,
+                                        onClick = {
+                                            runEdit(false) {
+                                                store.patchProject(
+                                                    view,
+                                                    JSONObject().put("showCompleted", !showDone),
                                                 )
-                                                .filter { it.isNotBlank() }
-                                                .joinToString(" · ")
-                                        if (sub != "")
-                                            Text(
-                                                sub,
-                                                color =
-                                                    if (late) MaterialTheme.colorScheme.error
-                                                    else MaterialTheme.colorScheme.outline,
-                                                fontSize = 12.sp,
-                                            )
+                                            }
+                                        },
+                                        label = { Text(text("Completed|Выполненные")) },
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        draft = current.copyJson()
+                                        screen = "edit_project"
+                                    }
+                                ) { Text(text("Edit|Изм.")) }
+                                TextButton(
+                                    onClick = {
+                                        draft = JSONObject().put("icon", "📂").put("color", "")
+                                        screen = "project"
+                                    }
+                                ) { Text(text("+ Sub|+ Подпроект")) }
+                                if (online) {
+                                    TextButton(onClick = { screen = "share" }) {
+                                        Text(text("Share|Поделиться"))
+                                    }
+                                }
+                                TextButton(
+                                    onClick = {
+                                        val delId = view
+                                        view = "today"
+                                        runEdit { store.deleteProject(delId) }
+                                    }
+                                ) { Text(text("Delete|Удалить")) }
+                            }
+                        }
+
+                        // Inline quick task add + search
+                        if (view !in setOf("completed", "trash")) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.weight(1f)) {
+                                    Field("Quick add task…|Быстро добавить задачу…", quickTitle) {
+                                        quickTitle = it
+                                    }
+                                }
+                                TextButton(
+                                    enabled = quickTitle.isNotBlank() && bound("inbox").isNotEmpty(),
+                                    onClick = {
+                                        val d =
+                                            when (view) {
+                                                "today" -> today.toString()
+                                                "tomorrow", "next" -> today.plusDays(1).toString()
+                                                else -> ""
+                                            }
+                                        val t =
+                                            JSONObject()
+                                                .put("id", uuid())
+                                                .put("title", quickTitle.trim())
+                                                .put("day", d)
+                                                .put("priority", 4)
+                                                .put(
+                                                    "project",
+                                                    current?.getString("id")
+                                                        ?: bound(if (d == "") "inbox" else "date"),
+                                                )
+                                        if (view.startsWith("tag:")) {
+                                            t.put("tags", view.removePrefix("tag:"))
+                                        }
+                                        quickTitle = ""
+                                        save(t, closeScreen = false)
+                                    },
+                                ) { Text("+", fontSize = 24.sp) }
+                            }
+                        }
+                        Field("Search all tasks|Поиск по задачам", query) { query = it }
+                        Spacer(Modifier.height(8.dp))
+
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            contentPadding = PaddingValues(bottom = 96.dp),
+                        ) {
+                            if (selected.isEmpty()) {
+                                item {
+                                    Text(
+                                        text("No tasks|Нет задач"),
+                                        Modifier.padding(vertical = 32.dp),
+                                        color = MaterialTheme.colorScheme.outline,
+                                    )
+                                }
+                            }
+                            items(selected, key = { it.getString("id") }) { t ->
+                                val day = t.optString("day")
+                                val late = day.isNotEmpty() && day < today.toString() && !t.optBoolean("done")
+                                if (
+                                    view == "today" &&
+                                        query.isEmpty() &&
+                                        selected.firstOrNull {
+                                            (it.optString("day") < today.toString()) == late
+                                        } == t
+                                ) {
+                                    Text(
+                                        if (late) text("Overdue|Просроченные") else label("today"),
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (late) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onBackground,
+                                        modifier = Modifier.padding(vertical = 6.dp),
+                                    )
+                                }
+                                val done = t.optBoolean("done")
+                                val byName = t.optString("byName")
+                                val strikeColor =
+                                    if (done && byName.isNotEmpty())
+                                        listOf(
+                                            Color(0xff9372df),
+                                            Color(0xffcd6d40),
+                                            Color(0xff368b7a),
+                                            Color(0xff527dbb),
+                                        )[byName.hashCode().and(3)]
+                                    else MaterialTheme.colorScheme.onSurface
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier =
+                                        Modifier.fillMaxWidth().clickable {
+                                            draft = t
+                                            screen = "edit"
+                                        },
+                                ) {
+                                    Row(
+                                        Modifier.padding(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Checkbox(
+                                            done,
+                                            { save(t.copyJson().put("done", it), closeScreen = false) },
+                                            enabled = view != "trash" && !(done && t.optBoolean("daily")),
+                                            colors =
+                                                CheckboxDefaults.colors(
+                                                    uncheckedColor =
+                                                        when (t.optInt("priority")) {
+                                                            1 -> Color(0xffd9383a)
+                                                            2 -> Color(0xffec9031)
+                                                            3 -> Color(0xff3973ba)
+                                                            else -> MaterialTheme.colorScheme.outline
+                                                        }
+                                                ),
+                                        )
+                                        Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                parseColorHex(t.optString("color"))?.let { col ->
+                                                    Box(
+                                                        Modifier.size(8.dp)
+                                                            .background(col, CircleShape)
+                                                    )
+                                                    Spacer(Modifier.width(6.dp))
+                                                }
+                                                Text(
+                                                    t.optString("title"),
+                                                    color = strikeColor,
+                                                    fontWeight = FontWeight.Medium,
+                                                    textDecoration =
+                                                        if (done) TextDecoration.LineThrough else null,
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                )
+                                                if (done && byName.isNotEmpty()) {
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Surface(color = strikeColor, shape = CircleShape) {
+                                                        Text(
+                                                            initials(byName),
+                                                            color = Color.White,
+                                                            fontSize = 10.sp,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            val projName =
+                                                projects
+                                                    .find { it["id"] == t["project"] }
+                                                    ?.let {
+                                                        if (isHidden(it)) "" else "${it.optString("icon")} ${it.optString("name")}"
+                                                    }
+                                                    .orEmpty()
+                                            val missedBadge =
+                                                if (late && t.optBoolean("daily"))
+                                                    " ×" + missedCount(t, today)
+                                                else ""
+                                            val tagsStr = taskTags(t).joinToString(" ") { "#$it" }
+                                            val extras =
+                                                listOfNotNull(
+                                                    if (t.optString("url").isNotBlank()) "🔗" else null,
+                                                    if (t.optString("fileUrl").isNotBlank()) "📁" else null,
+                                                    t.rows("images").takeIf { it.isNotEmpty() }?.let { "🖼${it.size}" },
+                                                    t.rows("comments").takeIf { it.isNotEmpty() }?.let { "💬${it.size}" },
+                                                ).joinToString(" ")
+                                            val sub =
+                                                listOf(day + missedBadge, t.optString("time"), projName, tagsStr, extras)
+                                                    .filter { it.isNotBlank() }
+                                                    .joinToString(" · ")
+                                            if (sub.isNotEmpty()) {
+                                                Text(
+                                                    sub,
+                                                    color =
+                                                        if (late) MaterialTheme.colorScheme.error
+                                                        else MaterialTheme.colorScheme.outline,
+                                                    fontSize = 12.sp,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -561,109 +989,297 @@ private fun Planner() {
             }
         }
     }
+
+    if (isTablet) {
+        PermanentNavigationDrawer(drawerContent = drawerContent, content = mainScaffold)
+    } else {
+        ModalNavigationDrawer(drawerState = drawerState, drawerContent = drawerContent, content = mainScaffold)
+    }
 }
 
 @Composable
-private fun Account(
-    online: Boolean,
-    local: () -> Unit,
-    logout: () -> Unit,
-    login: (String, JSONObject) -> Unit,
+private fun ProjectForm(
+    initial: JSONObject,
+    isEdit: Boolean,
+    parentId: String?,
+    onSave: (String, String, String) -> Unit,
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val direct by DirectSync.running.collectAsState()
-    val service = android.content.Intent(context, DirectSync::class.java)
-    var host by remember { mutableStateOf("https://") }
-    var name by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf(initial.optString("name")) }
+    var icon by remember { mutableStateOf(initial.optString("icon", "📂").ifBlank { "📂" }) }
+    var color by remember { mutableStateOf(initial.optString("color")) }
+    var group by remember { mutableStateOf("💻") }
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            if (isEdit) text("Edit project|Изменить проект")
+            else if (parentId != null) text("New subproject|Новый подпроект")
+            else text("New project|Новый проект"),
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Field("Project name|Название проекта", name) { name = it }
+        Field("Emoji|Эмодзи", icon) { icon = it }
+        Strip {
+            emojiCatalog.keys.forEach { g ->
+                FilterChip(group == g, { group = g }, { Text(g) })
+            }
+        }
+        Strip {
+            emojiCatalog[group].orEmpty().forEach { em ->
+                FilterChip(icon == em, { icon = em }, { Text(em, fontSize = 18.sp) })
+            }
+        }
+        Strip {
+            colorSwatches.forEach { hex ->
+                val c = parseColorHex(hex) ?: MaterialTheme.colorScheme.surfaceVariant
+                Box(
+                    Modifier.size(28.dp)
+                        .background(c, CircleShape)
+                        .border(
+                            if (color == hex) 3.dp else 1.dp,
+                            if (color == hex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                            CircleShape,
+                        )
+                        .clickable { color = hex }
+                )
+            }
+        }
+        Button(
+            enabled = name.isNotBlank() && name.trim() !in listOf("inbox", "date"),
+            onClick = { onSave(name.trim(), icon.ifBlank { "📂" }, color) },
+        ) { Text(text("Save|Сохранить")) }
+    }
+}
+
+@Composable
+private fun SettingsScreen(
+    store: Store,
+    state: JSONObject,
+    online: Boolean,
+    themePref: String,
+    onThemeChange: (String) -> Unit,
+    langPref: String,
+    onLangChange: (String) -> Unit,
+    onInfo: (String) -> Unit,
+    onError: (String) -> Unit,
+    onImportIcs: () -> Unit,
+    onLocal: () -> Unit,
+    onLogout: () -> Unit,
+    onLogin: (String, JSONObject) -> Unit,
+    onDomainChanged: (JSONObject) -> Unit,
+    onPrefsUpdated: (JSONObject) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE) }
+    var pushMode by remember { mutableStateOf(prefs.getString("push_mode", "periodic") ?: "periodic") }
+    var host by remember { mutableStateOf(state.optString("host", "https://")) }
+    var name by remember { mutableStateOf(state.optString("login")) }
     var pw by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    var recovery by remember { mutableStateOf("") }
     var invite by remember { mutableStateOf("") }
+    var tokName by remember { mutableStateOf("n8n") }
+    var sessions by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var grants by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var remCodes by remember { mutableStateOf(0) }
     val secret = remember { newSeed() }
+
+    LaunchedEffect(online) {
+        if (online) {
+            withContext(Dispatchers.IO) {
+                runCatching { store.listSessions() }.getOrNull()?.let { s ->
+                    sessions = s.rows("sessions")
+                    remCodes = s.optInt("recoveryCodesRemaining", 0)
+                }
+                runCatching { store.listGrants() }.getOrNull()?.let { g ->
+                    grants = g.rows("grants")
+                }
+            }
+        }
+    }
+
     Column(
         Modifier.verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(text("Server|Сервер"), fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Text(text("Appearance & Language|Тема и язык"), fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Strip {
+            listOf("auto" to "System|Системная", "light" to "Light|Светлая", "dark" to "Dark|Тёмная").forEach { (k, lbl) ->
+                FilterChip(themePref == k, { onThemeChange(k) }, { Text(text(lbl)) })
+            }
+        }
+        Strip {
+            listOf("auto" to "Auto|Авто", "en" to "English|English", "ru" to "Русский|Русский").forEach { (k, lbl) ->
+                FilterChip(langPref == k, { onLangChange(k) }, { Text(text(lbl)) })
+            }
+        }
+
+        HorizontalDivider()
+        Text(text("Notifications transport|Транспорт уведомлений"), fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Strip {
+            listOf(
+                "fcm" to "Firebase (FCM)",
+                "unifiedpush" to "UnifiedPush / ntfy",
+                "direct" to "DirectSync",
+                "periodic" to "Periodic",
+            ).forEach { (mode, lbl) ->
+                FilterChip(
+                    selected = pushMode == mode,
+                    onClick = {
+                        pushMode = mode
+                        PushManager.applyTransport(context.applicationContext, mode)
+                    },
+                    label = { Text(lbl) },
+                )
+            }
+        }
+
+        HorizontalDivider()
+        Text(text("Server & Account|Сервер и аккаунт"), fontWeight = FontWeight.Bold, fontSize = 18.sp)
         Field("HTTPS", host) { host = it }
         Field("Login|Логин", name) { name = it }
         Field("Password|Пароль", pw, true) { pw = it }
-        Field("Invitation for a new account|Приглашение для регистрации", invite, true) {
-            invite = it
-        }
-        if (invite.isNotEmpty())
-            Text(
-                text("Enter this key in your authenticator|Добавь ключ в приложение 2FA") +
-                    "\n" +
-                    secret
-            )
         Field("TOTP", code) { code = it }
-        Button(
-            onClick = {
-                val c = JSONObject().put("login", name.trim()).put("password", pw).put("code", code)
-                if (invite.isNotBlank()) c.put("invite", invite.trim()).put("secret", secret)
-                login(host.trim(), c)
-            }
-        ) {
-            Text(text("Connect|Подключиться"))
+        Field("Recovery code (optional)|Резервный код (опционально)", recovery) { recovery = it }
+        Field("Invitation for new account|Приглашение (только регистрация)", invite, true) { invite = it }
+        if (invite.isNotEmpty()) {
+            Text(text("Add key to 2FA app|Добавь ключ в 2FA") + "\n$secret", fontSize = 13.sp)
         }
-        if (online) {
-            TextButton(
+        Strip {
+            Button(
                 onClick = {
-                    if (direct) context.stopService(service)
-                    else
-                        runCatching { context.startForegroundService(service) }
-                            .onFailure {
-                                android.widget.Toast.makeText(
-                                        context,
-                                        text(
-                                            "Unavailable. Periodic sync continues.|Недоступно. Периодическая синхронизация продолжится."
-                                        ),
-                                        android.widget.Toast.LENGTH_LONG,
-                                    )
-                                    .show()
+                    val c = JSONObject().put("login", name.trim()).put("password", pw).put("code", code)
+                    if (recovery.isNotBlank()) c.put("recoveryCode", recovery.trim())
+                    if (invite.isNotBlank()) c.put("invite", invite.trim()).put("secret", secret)
+                    onLogin(host.trim(), c)
+                }
+            ) { Text(text("Connect|Подключиться")) }
+            if (online) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            try {
+                                val updated = withContext(Dispatchers.IO) { store.changeServerDomain(host) }
+                                onDomainChanged(updated)
+                            } catch (e: Exception) {
+                                onError(e.message ?: "HINA-MOB02")
                             }
-                }
-            ) {
-                Text(
-                    if (direct) text("Stop direct sync|Остановить прямую синхронизацию")
-                    else text("Start direct sync|Включить прямую синхронизацию")
-                )
-            }
-            TextButton(
-                onClick = {
-                    context.stopService(service)
-                    logout()
-                }
-            ) {
-                Text(text("Sign out on this device|Выйти на этом устройстве"))
+                        }
+                    }
+                ) { Text(text("Change domain|Сменить домен")) }
             }
         }
-        if (online)
-            TextButton(
-                onClick = {
-                    context.stopService(service)
-                    local()
-                }
-            ) {
-                Text(text("Open local profile|Открыть локальный профиль"))
+
+        if (online) {
+            Strip {
+                TextButton(onClick = {
+                    PushManager.applyTransport(context.applicationContext, "periodic")
+                    onLogout()
+                }) { Text(text("Sign out|Выйти")) }
+                TextButton(onClick = {
+                    PushManager.applyTransport(context.applicationContext, "periodic")
+                    onLocal()
+                }) { Text(text("Local profile|Локальный профиль")) }
             }
+
+            HorizontalDivider()
+            Text(
+                text("Active sessions|Активные устройства") + " (2FA codes: $remCodes)",
+                fontWeight = FontWeight.Bold,
+            )
+            sessions.forEach { s ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${s.optString("label")} ${if (s.optBoolean("current")) "(current)" else ""}",
+                        Modifier.weight(1f),
+                        fontSize = 13.sp,
+                    )
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { runCatching { store.revokeSession(s.getString("id")) } }
+                                sessions = sessions.filterNot { it.getString("id") == s.getString("id") }
+                            }
+                        }
+                    ) { Text(text("Revoke|Отозвать")) }
+                }
+            }
+
+            HorizontalDivider()
+            Text(text("Integration tokens (n8n / MCP)|Токены интеграций (n8n / MCP)"), fontWeight = FontWeight.Bold)
+            Field("Token name|Название токена", tokName) { tokName = it }
+            Strip {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            try {
+                                val res = withContext(Dispatchers.IO) { store.createGrant("api", tokName) }
+                                onInfo("API token: " + res.getString("token"))
+                                grants = withContext(Dispatchers.IO) { store.listGrants().rows("grants") }
+                            } catch (e: Exception) {
+                                onError(e.message ?: "Error")
+                            }
+                        }
+                    }
+                ) { Text("+ API") }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            try {
+                                val res = withContext(Dispatchers.IO) { store.createGrant("mcp", tokName) }
+                                onInfo("MCP token: " + res.getString("token"))
+                                grants = withContext(Dispatchers.IO) { store.listGrants().rows("grants") }
+                            } catch (e: Exception) {
+                                onError(e.message ?: "Error")
+                            }
+                        }
+                    }
+                ) { Text("+ MCP") }
+            }
+            grants.forEach { g ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${g.optString("name")} [${g.optString("kind")}]", Modifier.weight(1f), fontSize = 13.sp)
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { runCatching { store.revokeGrant(g.getString("id")) } }
+                                grants = grants.filterNot { it.getString("id") == g.getString("id") }
+                            }
+                        }
+                    ) { Text(text("Revoke|Отозвать")) }
+                }
+            }
+        }
+
+        HorizontalDivider()
+        TextButton(onClick = onImportIcs) { Text(text("Import ICS file|Импорт ICS-файла")) }
+        Spacer(Modifier.height(48.dp))
     }
 }
 
 @Composable
-private fun Edit(
+private fun EditTask(
     state: JSONObject,
     t: JSONObject,
     projects: List<JSONObject>,
+    onOpenUri: (String) -> Unit,
     save: (JSONObject) -> Unit,
 ) {
     var b by remember { mutableStateOf(t.copyJson()) }
+    var mdPreview by remember { mutableStateOf(false) }
+    var newComment by remember { mutableStateOf("") }
     fun set(k: String, v: Any) {
         b = b.copyJson().put(k, v)
     }
+
+    val rec = b.optJSONObject("recurrence")
+    var recInterval by remember { mutableStateOf((rec?.optInt("interval", 1) ?: 1).toString()) }
+    var recEnd by remember { mutableStateOf(rec?.optString("endDate").orEmpty()) }
+    var recMax by remember { mutableStateOf(if (rec?.has("maxCount") == true) rec.optInt("maxCount").toString() else "") }
+
     Column(
         Modifier.verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Field("Title|Задача", b.optString("title")) { set("title", it) }
         Strip {
@@ -680,165 +1296,235 @@ private fun Edit(
             listOf("inbox", "today", "tomorrow").forEachIndexed { i, d ->
                 TextButton(
                     onClick = {
-                        set(
-                            "day",
-                            if (i == 0) ""
-                            else LocalDate.now().plusDays((i - 1).toLong()).toString(),
-                        )
+                        set("day", if (i == 0) "" else LocalDate.now().plusDays((i - 1).toLong()).toString())
                     }
-                ) {
-                    Text(if (i == 0) text("No date|Без даты") else label(d))
-                }
+                ) { Text(if (i == 0) text("No date|Без даты") else label(d)) }
             }
         }
         Field("Time HH:mm|Время ЧЧ:ММ", b.optString("time")) { set("time", it) }
+
         val total = b.optString("offset").toIntOrNull()
         var days by remember { mutableStateOf(total?.div(1440)?.toString().orEmpty()) }
         var hrs by remember { mutableStateOf(total?.div(60)?.rem(24)?.toString().orEmpty()) }
         var mins by remember { mutableStateOf(total?.rem(60)?.toString().orEmpty()) }
-        fun offset() {
+        fun updateOffset() {
             set(
                 "offset",
                 if (days + hrs + mins == "") ""
-                else
-                    ((days.toIntOrNull() ?: 0) * 1440 +
-                            (hrs.toIntOrNull() ?: 0) * 60 +
-                            (mins.toIntOrNull() ?: 0))
-                        .toString(),
+                else ((days.toIntOrNull() ?: 0) * 1440 + (hrs.toIntOrNull() ?: 0) * 60 + (mins.toIntOrNull() ?: 0)).toString(),
             )
         }
         Text(text("Remind me before|Напомнить за"))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Box(Modifier.weight(1f)) {
-                Field("Days|Дни", days) {
-                    if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..3649) {
-                        days = it
-                        offset()
-                    }
-                }
+                Field("Days|Дни", days) { if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..3649) { days = it; updateOffset() } }
             }
             Box(Modifier.weight(1f)) {
-                Field("Hours|Часы", hrs) {
-                    if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..23) {
-                        hrs = it
-                        offset()
-                    }
-                }
+                Field("Hours|Часы", hrs) { if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..23) { hrs = it; updateOffset() } }
             }
             Box(Modifier.weight(1f)) {
-                Field("Min|Мин", mins) {
-                    if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..59) {
-                        mins = it
-                        offset()
-                    }
-                }
+                Field("Min|Мин", mins) { if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..59) { mins = it; updateOffset() } }
             }
         }
+
+        // Priority & Color swatches
         Strip {
             (1..4).forEach { i ->
                 FilterChip(b.optInt("priority", 4) == i, { set("priority", i) }, { Text("P$i") })
             }
         }
         Strip {
-            for ((period, caption) in
-                listOf(
-                    "" to "Once|Один раз",
-                    "daily" to "Daily|Ежедневно",
-                    "weekly" to "Weekly|Еженедельно",
-                    "monthly" to "Monthly|Ежемесячно",
-                    "yearly" to "Yearly|Ежегодно",
-                )) {
-                val active =
-                    if (b.optBoolean("daily")) b.optString("repeat").ifBlank { "daily" } else ""
+            colorSwatches.forEach { hex ->
+                val c = parseColorHex(hex) ?: MaterialTheme.colorScheme.surfaceVariant
+                Box(
+                    Modifier.size(26.dp)
+                        .background(c, CircleShape)
+                        .border(
+                            if (b.optString("color") == hex) 3.dp else 1.dp,
+                            if (b.optString("color") == hex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                            CircleShape,
+                        )
+                        .clickable { set("color", hex) }
+                )
+            }
+        }
+
+        // Full Recurrence
+        val activeFreq = if (b.optBoolean("daily")) b.optJSONObject("recurrence")?.optString("freq")?.ifBlank { null } ?: b.optString("repeat").ifBlank { "daily" } else ""
+        Strip {
+            listOf("" to "Once|Один раз", "daily" to "Daily|Ежедневно", "weekly" to "Weekly|Еженедельно", "monthly" to "Monthly|Ежемесячно", "yearly" to "Yearly|Ежегодно").forEach { (period, caption) ->
                 FilterChip(
-                    active == period,
+                    activeFreq == period,
                     {
                         set("repeat", period)
                         set("daily", period != "")
+                        if (period == "") {
+                            b = b.copyJson().apply { remove("recurrence") }
+                        } else {
+                            val r = b.optJSONObject("recurrence")?.copyJson() ?: JSONObject().put("mode", "scheduled").put("interval", 1)
+                            r.put("freq", period)
+                            set("recurrence", r)
+                        }
                     },
                     { Text(text(caption)) },
                 )
             }
         }
+        if (activeFreq.isNotEmpty()) {
+            val curRec = b.optJSONObject("recurrence") ?: JSONObject().put("mode", "scheduled").put("freq", activeFreq).put("interval", 1)
+            val mode = curRec.optString("mode", "scheduled")
+            Strip {
+                FilterChip(mode == "scheduled", { set("recurrence", curRec.copyJson().put("mode", "scheduled")) }, { Text(text("Scheduled|По расписанию")) })
+                FilterChip(mode == "after_completion", { set("recurrence", curRec.copyJson().put("mode", "after_completion")) }, { Text(text("After completion|После выполнения")) })
+            }
+            if (activeFreq == "weekly") {
+                val chosen = (0 until (curRec.optJSONArray("byWeekday")?.length() ?: 0)).map { curRec.getJSONArray("byWeekday").getString(it) }.toSet()
+                Strip {
+                    weekdays.forEach { wd ->
+                        FilterChip(
+                            wd in chosen,
+                            {
+                                val nextSet = if (wd in chosen) chosen - wd else chosen + wd
+                                set("recurrence", curRec.copyJson().put("byWeekday", JSONArray(nextSet.toList())))
+                            },
+                            { Text(wd) },
+                        )
+                    }
+                }
+            }
+            if (activeFreq == "monthly") {
+                val mm = curRec.optString("monthlyMode", "day_of_month")
+                Strip {
+                    FilterChip(mm == "day_of_month", { set("recurrence", curRec.copyJson().put("monthlyMode", "day_of_month")) }, { Text(text("Day of month|Число месяца")) })
+                    FilterChip(mm == "last_day", { set("recurrence", curRec.copyJson().put("monthlyMode", "last_day")) }, { Text(text("Last day|Последний день")) })
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.weight(1f)) { Field("Every N|Каждые N", recInterval) { recInterval = it } }
+                Box(Modifier.weight(1f)) { Field("End YYYY-MM-DD|До даты", recEnd) { recEnd = it } }
+                Box(Modifier.weight(1f)) { Field("Max|Макс", recMax) { recMax = it } }
+            }
+        }
+
+        // Subtasks
         var child by remember { mutableStateOf("") }
         val children = b.rows("subtasks")
         children.forEachIndexed { i, item ->
-            Row {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(
                     item.optBoolean("done"),
                     { done ->
-                        set(
-                            "subtasks",
-                            JSONArray(
-                                children.mapIndexed { j, t ->
-                                    if (i == j) t.copyJson().put("done", done) else t
-                                }
-                            ),
-                        )
+                        set("subtasks", JSONArray(children.mapIndexed { j, st -> if (i == j) st.copyJson().put("done", done) else st }))
                     },
                 )
-                Text(item.getString("title"), Modifier.weight(1f).padding(top = 10.dp))
-                TextButton({
-                    set("subtasks", JSONArray(children.filterIndexed { j, _ -> j != i }))
-                }) {
-                    Text("×")
-                }
+                Text(item.getString("title"), Modifier.weight(1f))
+                TextButton({ set("subtasks", JSONArray(children.filterIndexed { j, _ -> j != i })) }) { Text("×") }
             }
         }
-        Row {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { Field("Subtask|Подзадача", child) { child = it.take(256) } }
             TextButton(
                 {
-                    set(
-                        "subtasks",
-                        JSONArray(
-                            children +
-                                JSONObject()
-                                    .put("id", uuid())
-                                    .put("title", child.trim())
-                                    .put("done", false)
-                        ),
-                    )
+                    set("subtasks", JSONArray(children + JSONObject().put("id", uuid()).put("title", child.trim()).put("done", false)))
                     child = ""
                 },
                 enabled = child.isNotBlank() && children.size < 100,
-            ) {
-                Text("+")
+            ) { Text("+") }
+        }
+
+        // Markdown Description with Preview toggle
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(text("Description (Markdown)|Описание (Markdown)"), Modifier.weight(1f), fontWeight = FontWeight.Medium)
+            TextButton(onClick = { mdPreview = !mdPreview }) {
+                Text(if (mdPreview) text("Edit|Редактировать") else text("Preview|Просмотр"))
             }
         }
-        Field("Description|Описание", b.optString("description"), lines = 3) {
-            set("description", it)
+        if (mdPreview) {
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    b.optString("description").lines().forEach { line ->
+                        when {
+                            line.startsWith("# ") -> Text(line.removePrefix("# "), fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            line.startsWith("## ") -> Text(line.removePrefix("## "), fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            line.startsWith("- [x] ") -> Text("☑ " + line.removePrefix("- [x] "), textDecoration = TextDecoration.LineThrough)
+                            line.startsWith("- [ ] ") -> Text("☐ " + line.removePrefix("- [ ] "))
+                            line.startsWith("- ") -> Text("• " + line.removePrefix("- "))
+                            else -> Text(line)
+                        }
+                    }
+                }
+            }
+        } else {
+            Field("Description|Описание", b.optString("description"), lines = 3) { set("description", it) }
         }
-        Field("Tags|Теги", b.optString("tags")) { set("tags", it) }
-        Field("URL", b.optString("url")) { set("url", it) }
-        Field("File / folder|Файл или папка", b.optString("fileUrl")) { set("fileUrl", it) }
+
+        Field("Tags|Теги", taskTags(b).joinToString(", ")) { set("tags", it) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { Field("URL", b.optString("url")) { set("url", it) } }
+            if (b.optString("url").startsWith("http")) {
+                TextButton(onClick = { onOpenUri(b.optString("url")) }) { Text(text("Open|Открыть")) }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { Field("File / SMB / NFS|Файл / SMB / NFS", b.optString("fileUrl")) { set("fileUrl", it) } }
+            if (b.optString("fileUrl").isNotBlank()) {
+                TextButton(onClick = { onOpenUri(b.optString("fileUrl")) }) { Text(text("Open|Открыть")) }
+            }
+        }
+
         Images(state, b) { set("images", it) }
+
+        // Comments
+        Text(text("Comments|Комментарии"), fontWeight = FontWeight.Medium)
+        b.rows("comments").forEach { c ->
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(8.dp)) {
+                    Text("${c.optString("author")} · ${c.optString("created")}", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
+                    Text(c.optString("text"), fontSize = 14.sp)
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { Field("Add comment…|Добавить комментарий…", newComment) { newComment = it } }
+            TextButton(
+                enabled = newComment.isNotBlank(),
+                onClick = {
+                    val cur = b.rows("comments") + JSONObject().put("id", uuid()).put("author", state.optString("login")).put("text", newComment.trim()).put("created", Instant.now().toString())
+                    set("comments", JSONArray(cur))
+                    newComment = ""
+                },
+            ) { Text("+") }
+        }
+
         val enabled =
             b.optString("title").isNotBlank() &&
                 (b.optString("day") == "" || b.optString("day").realDate() != null) &&
                 (!b.optBoolean("daily") || b.optString("day") != "") &&
-                (b.optString("time") == "" ||
-                    runCatching { LocalTime.parse(b.optString("time")) }.isSuccess)
+                (b.optString("time") == "" || runCatching { LocalTime.parse(b.optString("time")) }.isSuccess)
         Strip {
             Button(
                 onClick = {
-                    if (
-                        t.optString("day") != b.optString("day") ||
-                            t.optString("repeat") != b.optString("repeat")
-                    )
-                        b.put("anchorDay", b.optString("day").realDate()?.dayOfMonth ?: 1)
-                    save(b)
+                    val out = b.copyJson()
+                    if (out.optBoolean("daily")) {
+                        val r = out.optJSONObject("recurrence")?.copyJson() ?: JSONObject().put("mode", "scheduled").put("freq", out.optString("repeat").ifBlank { "daily" })
+                        r.put("interval", (recInterval.toIntOrNull() ?: 1).coerceIn(1, 365))
+                        if (recEnd.realDate() != null) r.put("endDate", recEnd.trim()) else r.remove("endDate")
+                        recMax.toIntOrNull()?.takeIf { it > 0 }?.let { r.put("maxCount", it) } ?: r.remove("maxCount")
+                        out.put("recurrence", r)
+                    }
+                    if (t.optString("day") != out.optString("day") || t.optString("repeat") != out.optString("repeat")) {
+                        out.put("anchorDay", out.optString("day").realDate()?.dayOfMonth ?: 1)
+                    }
+                    save(out)
                 },
                 enabled = enabled,
-            ) {
-                Text(text("Save|Сохранить"))
-            }
-            if (t.has("title"))
-                TextButton(
-                    onClick = { save(t.copyJson().put("deleted", !t.optBoolean("deleted"))) }
-                ) {
+            ) { Text(text("Save|Сохранить")) }
+            if (t.has("title")) {
+                TextButton(onClick = { save(t.copyJson().put("deleted", !t.optBoolean("deleted"))) }) {
                     Text(if (t.optBoolean("deleted")) text("Restore|Вернуть") else label("trash"))
                 }
+            }
         }
+        Spacer(Modifier.height(48.dp))
     }
 }

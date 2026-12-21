@@ -3,7 +3,9 @@ package dev.hina
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -15,6 +17,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.crypto.*
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -35,7 +38,25 @@ fun newSeed(): String {
     return (1..32).map { "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[r.nextInt(32)] }.joinToString("")
 }
 
-fun post(host: String, path: String, data: JSONObject, token: String = ""): JSONObject {
+fun randomHex(bytes: Int): String {
+    val buf = ByteArray(bytes)
+    SecureRandom().nextBytes(buf)
+    return buf.joinToString("") { "%02x".format(it) }
+}
+
+fun hmacSha256Hex(key: String, msg: String): String {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(key.toByteArray(), "HmacSHA256"))
+    return mac.doFinal(msg.toByteArray()).joinToString("") { "%02x".format(it) }
+}
+
+fun apiCall(
+    host: String,
+    method: String,
+    path: String,
+    data: JSONObject? = null,
+    token: String = "",
+): JSONObject {
     val url = URL(host)
     require(
         url.protocol == "https" && url.userInfo == null && url.query == null && url.ref == null
@@ -47,17 +68,23 @@ fun post(host: String, path: String, data: JSONObject, token: String = ""): JSON
         c.instanceFollowRedirects = false
         c.connectTimeout = 8000
         c.readTimeout = 20000
-        c.requestMethod = "POST"
+        c.requestMethod = method
         c.setRequestProperty("Content-Type", "application/json")
         if (token.isNotBlank()) c.setRequestProperty("Authorization", "Bearer $token")
-        c.doOutput = true
-        c.outputStream.use { it.write(data.toString().toByteArray()) }
-        if (c.responseCode != 200) error("HTTP " + c.responseCode)
-        return JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+        if (data != null && method in setOf("POST", "PATCH", "PUT")) {
+            c.doOutput = true
+            c.outputStream.use { it.write(data.toString().toByteArray()) }
+        }
+        if (c.responseCode !in 200..299) error("HTTP " + c.responseCode)
+        val body = c.inputStream.bufferedReader().use { it.readText() }
+        return if (body.isBlank()) JSONObject() else JSONObject(body)
     } finally {
         c.disconnect()
     }
 }
+
+fun post(host: String, path: String, data: JSONObject, token: String = ""): JSONObject =
+    apiCall(host, "POST", path, data, token)
 
 class Store(private val ctx: Context) {
     companion object {
@@ -87,17 +114,32 @@ class Store(private val ctx: Context) {
             }
     }
 
-    private fun read(id: String): JSONObject? =
-        db.rawQuery("SELECT payload FROM profiles WHERE id=?", arrayOf(id)).use {
-            if (!it.moveToFirst()) null
-            else {
-                val blob = it.getBlob(0)
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob, 0, 12))
-                cipher.updateAAD(id.toByteArray())
-                JSONObject(String(cipher.doFinal(blob, 12, blob.size - 12)))
+    private fun read(id: String): JSONObject? {
+        val size =
+            db.rawQuery("SELECT length(payload) FROM profiles WHERE id=?", arrayOf(id)).use {
+                if (!it.moveToFirst()) return null
+                it.getInt(0)
             }
+        val blob = ByteArray(size)
+        var at = 0
+        while (at < size) {
+            db.rawQuery(
+                    "SELECT substr(payload,?,524288) FROM profiles WHERE id=?",
+                    arrayOf((at + 1).toString(), id),
+                )
+                .use {
+                    check(it.moveToFirst())
+                    val bytes = it.getBlob(0)
+                    check(bytes.isNotEmpty())
+                    bytes.copyInto(blob, at)
+                    at += bytes.size
+                }
         }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob, 0, 12))
+        cipher.updateAAD(id.toByteArray())
+        return JSONObject(String(cipher.doFinal(blob, 12, blob.size - 12)))
+    }
 
     private fun save(id: String, value: JSONObject) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -113,7 +155,7 @@ class Store(private val ctx: Context) {
         val id = active()
         return read(id)
             ?: JSONObject(
-                """{"id":"local","projects":[{"name":"inbox","id":"inbox"},{"name":"date","id":"date"}],"tasks":[],"pending":[],"create":[]}"""
+                """{"id":"local","projects":[{"name":"inbox","id":"inbox"},{"name":"date","id":"date"}],"tasks":[],"pending":[],"create":[],"preferences":{"inboxProject":"inbox","dateProject":"date","defaultReminderTime":"09:00","sortMode":"manual"}}"""
             )
     }
 
@@ -127,26 +169,174 @@ class Store(private val ctx: Context) {
 
     suspend fun login(host: String, data: JSONObject): JSONObject =
         network.withLock {
-            val result = post(host, "login", data.put("device", "Android"))
+            val cleanHost = host.trim().trimEnd('/')
+            val result = post(cleanHost, "login", data.put("device", "Android"))
             serial.withLock {
                 val actor = UUID.fromString(result.getString("id")).toString()
-                val id = host.trimEnd('/') + "|" + actor
+                val serverId = result.optString("serverId")
+                val id = if (serverId.isNotBlank()) "$serverId|$actor" else "$cleanHost|$actor"
                 require(result.getString("token").length == 64)
                 val state =
                     read(id)
+                        ?: read("$cleanHost|$actor")
                         ?: read(actor)?.takeIf {
-                            it.optString("host").trimEnd('/') == host.trimEnd('/')
+                            it.optString("host").trimEnd('/') == cleanHost
                         }
                         ?: result
                             .put("pending", JSONArray())
                             .put("create", JSONArray())
                             .put("tasks", JSONArray())
                             .put("projects", JSONArray())
-                state.put("id", id).put("host", host)
+                state.put("id", id).put("host", cleanHost)
+                if (serverId.isNotBlank()) state.put("serverId", serverId)
+                if (result.has("recoveryCodes")) {
+                    state.put("lastRecoveryCodes", result.getJSONArray("recoveryCodes"))
+                }
                 credentials(state, result)
                 save(id, state)
                 save("active", JSONObject().put("id", id))
                 state
+            }
+        }
+
+    /** Verify cryptographic server identity before switching domain to protect tokens. */
+    suspend fun changeServerDomain(newHostRaw: String): JSONObject =
+        network.withLock {
+            val s = authorized()
+            val id = s.getString("id")
+            val serverId = s.optString("serverId")
+            val family = s.optString("family")
+            val proofKey = s.optString("serverProofKey")
+            require(serverId.isNotBlank() && family.isNotBlank() && proofKey.isNotBlank()) {
+                "HINA-MOB02 Re-sign in to enable domain migration"
+            }
+            val newHost = newHostRaw.trim().trimEnd('/')
+            val nonce = randomHex(16)
+            val resp =
+                post(
+                    newHost,
+                    "identity/verify",
+                    JSONObject().put("family", family).put("nonce", nonce),
+                )
+            val expected = hmacSha256Hex(proofKey, "$serverId:$family:$nonce")
+            require(resp.optString("serverId") == serverId && resp.optString("proof") == expected) {
+                "HINA-MOB02 Server identity mismatch"
+            }
+            serial.withLock {
+                val cur = checkNotNull(read(id))
+                cur.put("host", newHost)
+                save(id, cur)
+                cur
+            }
+        }
+
+    suspend fun fetchPushConfig(): JSONObject =
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") == "local") return@withLock JSONObject()
+            post(s.getString("host"), "push", JSONObject().put("provider", "config"), s.getString("token"))
+        }
+
+    suspend fun registerPush(provider: String, endpoint: String?): JSONObject =
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") == "local") return@withLock JSONObject()
+            val body = JSONObject().put("provider", provider)
+            if (endpoint != null) body.put("endpoint", endpoint)
+            post(s.getString("host"), "push", body, s.getString("token"))
+        }
+
+    suspend fun listSessions(): JSONObject =
+        network.withLock {
+            val s = authorized()
+            apiCall(s.getString("host"), "GET", "sessions", null, s.getString("token"))
+        }
+
+    suspend fun revokeSession(family: String) =
+        network.withLock {
+            val s = authorized()
+            apiCall(s.getString("host"), "DELETE", "sessions/$family", null, s.getString("token"))
+        }
+
+    suspend fun listGrants(): JSONObject =
+        network.withLock {
+            val s = authorized()
+            apiCall(s.getString("host"), "GET", "grants", null, s.getString("token"))
+        }
+
+    suspend fun createGrant(kind: String, name: String): JSONObject =
+        network.withLock {
+            val s = authorized()
+            post(
+                s.getString("host"),
+                "grants",
+                JSONObject()
+                    .put("kind", kind)
+                    .put("name", name.ifBlank { kind })
+                    .put("allProjects", true)
+                    .put("write", true)
+                    .put("expiresInDays", 90),
+                s.getString("token"),
+            )
+        }
+
+    suspend fun revokeGrant(id: String) =
+        network.withLock {
+            val s = authorized()
+            apiCall(s.getString("host"), "DELETE", "grants/$id", null, s.getString("token"))
+        }
+
+    suspend fun patchProject(projectId: String, patch: JSONObject): JSONObject =
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") != "local") {
+                apiCall(s.getString("host"), "PATCH", "projects/$projectId", patch, s.getString("token"))
+            }
+            serial.withLock {
+                val cur = current()
+                val projs = cur.rows("projects").map { p ->
+                    if (p.optString("id") == projectId) {
+                        val copy = p.copyJson()
+                        patch.keys().forEach { k -> copy.put(k, patch.get(k)) }
+                        copy
+                    } else p
+                }
+                cur.put("projects", JSONArray(projs))
+                save(cur.getString("id"), cur)
+                cur
+            }
+        }
+
+    suspend fun deleteProject(projectId: String): JSONObject =
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") != "local") {
+                apiCall(s.getString("host"), "DELETE", "projects/$projectId", null, s.getString("token"))
+            }
+            serial.withLock {
+                val cur = current()
+                val projs = cur.rows("projects").filterNot {
+                    it.optString("id") == projectId || it.optString("parent") == projectId
+                }
+                cur.put("projects", JSONArray(projs))
+                save(cur.getString("id"), cur)
+                cur
+            }
+        }
+
+    suspend fun patchPreferences(patch: JSONObject): JSONObject =
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") != "local") {
+                apiCall(s.getString("host"), "PATCH", "preferences", patch, s.getString("token"))
+            }
+            serial.withLock {
+                val cur = current()
+                val prefs = cur.optJSONObject("preferences")?.copyJson() ?: JSONObject()
+                patch.keys().forEach { k -> prefs.put(k, patch.get(k)) }
+                cur.put("preferences", prefs)
+                save(cur.getString("id"), cur)
+                cur
             }
         }
 
@@ -164,17 +354,24 @@ class Store(private val ctx: Context) {
                     body.optBoolean("done") &&
                     before?.optBoolean("done") != true
             ) {
-                val due = java.time.LocalDate.parse(body.getString("day"))
-                val period = body.optString("repeat")
-                val anchor = body.optInt("anchorDay", due.dayOfMonth)
-                val count = missed(due, java.time.LocalDate.now().plusDays(1), period, anchor)
-                val next = repeatDay(due, period, maxOf(1, count), anchor)
-                val occurrence =
-                    body.copyJson().put("id", uuid()).put("day", next.toString()).put("done", false)
-                occurrence.put("anchorDay", anchor)
-                occurrence.rows("subtasks").forEach { it.put("done", false) }
-                rows = rows + occurrence
-                schedule(ctx, profile, occurrence)
+                val nextDate = nextAfterCompletion(body, java.time.LocalDate.now())
+                if (nextDate != null) {
+                    val due = java.time.LocalDate.parse(body.getString("day"))
+                    val anchor = body.optInt("anchorDay", due.dayOfMonth)
+                    val occurrence =
+                        body.copyJson()
+                            .put("id", uuid())
+                            .put("day", nextDate.toString())
+                            .put("done", false)
+                            .put("anchorDay", anchor)
+                    occurrence.remove("comments")
+                    val prevCount = occurrence.optInt("completedCount", 0) + 1
+                    occurrence.put("completedCount", prevCount)
+                    occurrence.optJSONObject("recurrence")?.put("completedCount", prevCount)
+                    occurrence.rows("subtasks").forEach { it.put("done", false) }
+                    rows = rows + occurrence
+                    schedule(ctx, profile, occurrence)
+                }
             }
             if (profile != "local") {
                 if (project) s.getJSONArray("create").put(body)
@@ -189,6 +386,7 @@ class Store(private val ctx: Context) {
             }
             s.put(list, JSONArray(listOf(body) + rows.filter { it["id"] != body["id"] }))
             save(profile, s)
+            HinaWidgetProvider.refreshAll(ctx)
             s
         }
 
@@ -207,14 +405,22 @@ class Store(private val ctx: Context) {
                         .put("id", id)
                         .put("title", item.title)
                         .put("day", item.day)
+                        .put("time", item.time)
                         .put("daily", item.daily)
                         .put("done", item.done)
                         .put("description", item.description)
                         .put("url", item.url)
+                        .put("tags", item.tags)
+                        .put("priority", item.priority)
+                        .put("offset", item.offset)
                         .put(
                             "project",
                             projects.getValue(if (item.day.isEmpty()) "inbox" else "date"),
                         )
+                if (item.recurrence != null) {
+                    body.put("recurrence", item.recurrence)
+                    body.put("repeat", item.recurrence.optString("freq"))
+                }
                 require(
                     item.title.toByteArray().size <= 2000 &&
                         body.toString().toByteArray().size < 60000
@@ -225,6 +431,7 @@ class Store(private val ctx: Context) {
                         .put(JSONObject().put("mutation", uuid()).put("body", body))
             }
             save(profile, s)
+            HinaWidgetProvider.refreshAll(ctx)
             s
         }
 
@@ -262,10 +469,14 @@ class Store(private val ctx: Context) {
             require(secret.length == 64)
             state.put(k, secret)
         }
+        if (result.has("serverId")) state.put("serverId", result.getString("serverId"))
+        if (result.has("family")) state.put("family", result.getString("family"))
+        if (result.has("serverProofKey")) {
+            state.put("serverProofKey", result.getString("serverProofKey"))
+        }
         state.put("renewAt", System.currentTimeMillis() + 720000L)
     }
 
-    // Only the network mutex holder may rotate. Never overwrite edits made during the request.
     private suspend fun authorized(): JSONObject {
         val s = load()
         val id = s.getString("id")
@@ -318,7 +529,6 @@ class Store(private val ctx: Context) {
         return cipher.doFinal(blob, 12, blob.size - 12)
     }
 
-    // Keep mappings durable so sending an offline mutation twice yields the same payload.
     private suspend fun prepare(s: JSONObject, command: JSONObject): JSONObject {
         val profile = s.getString("id")
         val out = command.copyJson()
@@ -342,7 +552,7 @@ class Store(private val ctx: Context) {
                             serial.withLock { save(cache, uploaded) }
                             uploaded
                         }
-                images.put(i, ref)
+                images.put(i, JSONObject().put("uploadId", ref.getString("uploadId")))
             }
         }
         return out
@@ -361,7 +571,6 @@ class Store(private val ctx: Context) {
         }
 
     suspend fun awaitUpdate(): Boolean {
-        // Do not block edits, refreshes or foreground pulls while the server waits.
         val s = network.withLock { authorized() }
         if (
             s.optString("id") == "local" ||
@@ -419,19 +628,27 @@ class Store(private val ctx: Context) {
                 }
             val prepared = commands.map { prepare(original, it) }
             val blocked = mutableSetOf<String>()
-            fun send(changes: List<JSONObject>) =
-                post(host, "sync", JSONObject().put("changes", JSONArray(changes)), token)
+            fun send(changes: List<JSONObject>, delta: Boolean = false) =
+                post(
+                    host,
+                    "sync",
+                    JSONObject()
+                        .put("changes", JSONArray(changes))
+                        .put("versions", if (delta) original.optJSONObject("versions") else null),
+                    token,
+                )
             val reply =
                 try {
-                    send(prepared)
+                    send(prepared, true)
                 } catch (e: IllegalStateException) {
-                    if (e.message != "HTTP 409") throw e
+                    if (e.message !in setOf("HTTP 400", "HTTP 403", "HTTP 409")) throw e
                     for ((id, group) in
                         prepared.groupBy { it.getJSONObject("body").getString("id") }) {
                         try {
                             send(group)
                         } catch (conflict: IllegalStateException) {
-                            if (conflict.message != "HTTP 409") throw conflict
+                            if (conflict.message !in setOf("HTTP 400", "HTTP 403", "HTTP 409"))
+                                throw conflict
                             blocked.add(id)
                         }
                     }
@@ -449,7 +666,19 @@ class Store(private val ctx: Context) {
                         it.getJSONObject("body").getString("id") in blocked
                     }
                 val local = s.rows("create").drop(original.rows("create").size)
-                val tasks = reply.rows("tasks").associateBy { it.getString("id") }.toMutableMap()
+                val tasks = linkedMapOf<String, JSONObject>()
+                if (reply.optBoolean("delta")) {
+                    s.rows("tasks").forEach { tasks[it.getString("id")] = it }
+                    reply.rows("removed").forEach { row ->
+                        val id = row.getString("id")
+                        if (tasks[id]?.optString("project") == row.getString("project"))
+                            tasks.remove(id)
+                    }
+                }
+                reply.rows("tasks").forEach { tasks[it.getString("id")] = it }
+                s.put("versions", reply.optJSONObject("versions"))
+                if (reply.has("preferences")) s.put("preferences", reply.getJSONObject("preferences"))
+                if (reply.has("serverId")) s.put("serverId", reply.getString("serverId"))
                 rest.map { it.getJSONObject("body") }.forEach { tasks[it.getString("id")] = it }
                 val previous = s.rows("tasks").associateBy { it.getString("id") }
                 s.put("pending", JSONArray(rest))
@@ -461,6 +690,7 @@ class Store(private val ctx: Context) {
                 val events = reply.rows("events")
                 s.put("last", maxOf(last, events.maxOfOrNull { it.getLong("id") } ?: 0L))
                 save(profile, s)
+                HinaWidgetProvider.refreshAll(ctx)
                 tasks.forEach { (id, t) ->
                     if (
                         t.optString("offset").isNotEmpty() &&
@@ -478,6 +708,7 @@ class Store(private val ctx: Context) {
                                 it.getInt("id"),
                                 it.getString("actor") + " · " + it.getString("action"),
                                 task.optString("title"),
+                                task.optString("id"),
                             )
                         }
                 s
@@ -485,22 +716,48 @@ class Store(private val ctx: Context) {
         }
 }
 
-fun notify(ctx: Context, id: Int, title: String, body: String) {
+fun notify(ctx: Context, id: Int, title: String, body: String, taskId: String? = null) {
     val manager = ctx.getSystemService(NotificationManager::class.java)
     if (!manager.areNotificationsEnabled()) return
     manager.createNotificationChannel(
         NotificationChannel("hina", "Hina", NotificationManager.IMPORTANCE_DEFAULT)
     )
-    manager.notify(
-        id,
+    val open =
+        PendingIntent.getActivity(
+            ctx,
+            id,
+            Intent(ctx, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    val builder =
         Notification.Builder(ctx, "hina")
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
             .setContentTitle(title)
             .setContentText(body)
+            .setContentIntent(open)
             .setVisibility(Notification.VISIBILITY_SECRET)
             .setAutoCancel(true)
-            .build(),
-    )
+    if (!taskId.isNullOrBlank()) {
+        val completeIntent =
+            PendingIntent.getBroadcast(
+                ctx,
+                id,
+                Intent(ctx, NotificationActionReceiver::class.java)
+                    .setAction(NotificationActionReceiver.ACTION_COMPLETE)
+                    .putExtra(NotificationActionReceiver.EXTRA_TASK_ID, taskId)
+                    .putExtra(NotificationActionReceiver.EXTRA_NOTIF_ID, id),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        builder.addAction(
+            Notification.Action.Builder(
+                    null as android.graphics.drawable.Icon?,
+                    text("Complete|Выполнить"),
+                    completeIntent,
+                )
+                .build()
+        )
+    }
+    manager.notify(id, builder.build())
 }
 
 class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
@@ -573,6 +830,7 @@ class Reminder(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
                             it.getString("id").hashCode(),
                             "Hina",
                             it.getString("title"),
+                            it.getString("id"),
                         )
                     }
             Result.success()
