@@ -8,3 +8,8 @@
 
 - Serialize refresh and session replacement across foreground and background sync. Long polling must release the network mutex while waiting. Keep periodic work after the direct service stops.
 - Encrypt staged images with a profile and file identifier as authenticated data. Persist upload mappings to keep mutation retries stable.
+
+## Signing
+
+- Dev APKs are signed in an isolated `sign` job using secrets `HINA_ANDROID_DEV_KEYSTORE` / `HINA_ANDROID_DEV_PASSWORD` (alias `hina-dev`, pinned cert SHA-256 `8c27677885a7b46d6a3a25a6936742fef0ec99b49fe4e013e6b87ee210dd1393`) so dev updates install cleanly over previous dev builds.
+- Release APKs use separate secrets `HINA_ANDROID_RELEASE_KEYSTORE` / `HINA_ANDROID_RELEASE_PASSWORD` (alias `hina-release`, pinned cert SHA-256 `2efc4cea3d5d678185263ffc0375132b765ce8bcaeadaaf26d200944ccf17d48`).

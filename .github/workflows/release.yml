@@ -1,0 +1,128 @@
+name: Android release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.1.0)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    outputs:
+      checksum: ${{ steps.hash.outputs.value }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - run: ./gradlew testDebugUnitTest assembleRelease
+      - id: hash
+        run: |
+          apk=$(find build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n1)
+          test -f "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 "$apk" Hina-release-unsigned.apk
+          echo "value=$(sha256sum Hina-release-unsigned.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Hina-android-release-raw
+          path: Hina-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Hina-android-release-raw
+          path: raw
+          digest-mismatch: error
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - run: sdkmanager "build-tools;35.0.0"
+      - name: Sign release APK
+        env:
+          KEY: ${{ secrets.HINA_ANDROID_RELEASE_KEYSTORE }}
+          STORE_PASSWORD: ${{ secrets.HINA_ANDROID_RELEASE_PASSWORD }}
+          EXPECTED: ${{ needs.build.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          test "$(sha256sum raw/Hina-release-unsigned.apk | cut -d' ' -f1)" = "$EXPECTED"
+          mkdir -p dist
+          file=$(mktemp "$RUNNER_TEMP/hina-release-ks.XXXXXX")
+          trap 'rm -f "$file"' EXIT
+          chmod 600 "$file"
+          printf '%s' "$KEY" | base64 -d > "$file"
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign \
+            --ks "$file" \
+            --ks-key-alias hina-release \
+            --ks-pass env:STORE_PASSWORD \
+            --v4-signing-enabled false \
+            --out dist/Hina.apk \
+            raw/Hina-release-unsigned.apk
+          "$signer" verify --print-certs dist/Hina.apk | grep -Fx "Signer #1 certificate SHA-256 digest: 2efc4cea3d5d678185263ffc0375132b765ce8bcaeadaaf26d200944ccf17d48"
+          sha256sum dist/Hina.apk > dist/Hina.apk.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Hina-android-release
+          path: |
+            dist/Hina.apk
+            dist/Hina.apk.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    concurrency:
+      group: distribution-uploads
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Hina-android-release
+          path: dist
+          digest-mismatch: error
+      - name: Upload release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          expected_sha=$(cut -d' ' -f1 dist/Hina.apk.sha256)
+          actual_sha=$(sha256sum dist/Hina.apk | cut -d' ' -f1)
+          test "$expected_sha" = "$actual_sha"
+          body=$(printf 'Release `%s` from commit `%s`.\n\n- Asset: `Hina.apk`\n- SHA-256: `%s`\n' "$TAG" "$SOURCE_SHA" "$actual_sha")
+          release_id=$(gh api -X POST "repos/$REPO/releases" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$SOURCE_SHA" \
+            -f name="Hina $TAG" \
+            -f body="$body" \
+            -F draft=true \
+            -F prerelease=false \
+            --jq '.id')
+          upload_url=$(gh api "repos/$REPO/releases/$release_id" --jq '.upload_url' | sed 's/{?name,label}//')
+          uploaded_digest=$(curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary "@dist/Hina.apk" \
+            "$upload_url?name=Hina.apk" | jq -r '.digest // ""')
+          if [ -n "$uploaded_digest" ]; then
+            test "$uploaded_digest" = "sha256:$actual_sha"
+          fi
+          gh api "repos/$REPO/releases/$release_id" --jq '"Release Draft URL: \(.html_url)"'

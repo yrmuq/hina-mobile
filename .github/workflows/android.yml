@@ -15,6 +15,8 @@ jobs:
   compose:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    outputs:
+      checksum: ${{ steps.hash.outputs.value }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,22 +28,65 @@ jobs:
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
       - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - run: ./gradlew testDebugUnitTest assembleDebug
-      - run: |
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose build/outputs/apk/debug/Hina-debug.apk
-          cp build/outputs/apk/debug/Hina-debug.apk Hina-dev.apk
-          sha256sum Hina-dev.apk > Hina-dev.apk.sha256
+      - id: hash
+        run: |
+          cp build/outputs/apk/debug/Hina-debug.apk Hina-raw.apk
+          echo "value=$(sha256sum Hina-raw.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - if: github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: Hina-android-raw
+          path: Hina-raw.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: compose
+    if: github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Hina-android-raw
+          path: raw
+          digest-mismatch: error
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - run: sdkmanager "build-tools;35.0.0"
+      - name: Sign development APK
+        env:
+          KEY: ${{ secrets.HINA_ANDROID_DEV_KEYSTORE }}
+          STORE_PASSWORD: ${{ secrets.HINA_ANDROID_DEV_PASSWORD }}
+          EXPECTED: ${{ needs.compose.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          test "$(sha256sum raw/Hina-raw.apk | cut -d' ' -f1)" = "$EXPECTED"
+          mkdir -p dist
+          file=$(mktemp "$RUNNER_TEMP/hina-dev-ks.XXXXXX")
+          trap 'rm -f "$file"' EXIT
+          chmod 600 "$file"
+          printf '%s' "$KEY" | base64 -d > "$file"
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign \
+            --ks "$file" \
+            --ks-key-alias hina-dev \
+            --ks-pass env:STORE_PASSWORD \
+            --v4-signing-enabled false \
+            --out dist/Hina-dev.apk \
+            raw/Hina-raw.apk
+          "$signer" verify --print-certs dist/Hina-dev.apk | grep -Fx "Signer #1 certificate SHA-256 digest: 8c27677885a7b46d6a3a25a6936742fef0ec99b49fe4e013e6b87ee210dd1393"
+          sha256sum dist/Hina-dev.apk > dist/Hina-dev.apk.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
           name: Hina-android-dev
           path: |
-            Hina-dev.apk
-            Hina-dev.apk.sha256
+            dist/Hina-dev.apk
+            dist/Hina-dev.apk.sha256
           if-no-files-found: error
           retention-days: 3
 
   draft:
-    needs: compose
+    needs: sign
     if: github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-26.04
     permissions:
