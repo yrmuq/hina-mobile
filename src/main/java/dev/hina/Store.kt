@@ -128,15 +128,20 @@ class Store(private val ctx: Context) {
     suspend fun login(host: String, data: JSONObject): JSONObject {
         val result = post(host, "login", data)
         return serial.withLock {
-            val id = result.getString("id")
+            val actor = UUID.fromString(result.getString("id")).toString()
+            val id = host.trimEnd('/') + "|" + actor
+            require(result.getString("token").length == 64)
             val state =
                 read(id)
+                    ?: read(actor)?.takeIf {
+                        it.optString("host").trimEnd('/') == host.trimEnd('/')
+                    }
                     ?: result
                         .put("pending", JSONArray())
                         .put("create", JSONArray())
                         .put("tasks", JSONArray())
                         .put("projects", JSONArray())
-            state.put("token", result.getString("token")).put("host", host)
+            state.put("id", id).put("token", result.getString("token")).put("host", host)
             save(id, state)
             save("active", JSONObject().put("id", id))
             state
@@ -216,6 +221,34 @@ class Store(private val ctx: Context) {
             s
         }
 
+    suspend fun keepCopy(profile: String, expected: String) =
+        serial.withLock {
+            val s = current()
+            check(s["id"] == profile)
+            val drafts = s.getJSONArray("drafts")
+            val item = drafts.getJSONObject(0)
+            check(item.getString("id") == expected)
+            drafts.remove(0)
+            for (field in
+                listOf(
+                    "by",
+                    "byName",
+                    "completedAt",
+                    "successor",
+                    "rev",
+                    "icsUid",
+                    "parent",
+                    "parentId",
+                )) item.remove(field)
+            val name = if (item.optString("day").isEmpty()) "inbox" else "date"
+            val project = s.rows("projects").first { it.optString("name") == name }.getString("id")
+            item.put("id", uuid()).put("done", false).put("deleted", false).put("project", project)
+            s.getJSONArray("tasks").put(item)
+            s.getJSONArray("pending").put(JSONObject().put("body", item).put("mutation", uuid()))
+            save(profile, s)
+            s
+        }
+
     suspend fun share(profile: String, id: String, user: String) {
         val s = load()
         check(s["id"] == profile)
@@ -241,11 +274,36 @@ class Store(private val ctx: Context) {
                     bytes += it.toString().toByteArray().size
                     bytes < 950000
                 }
-            val reply = post(host, "sync", JSONObject().put("changes", JSONArray(commands)), token)
+            val blocked = mutableSetOf<String>()
+            fun send(changes: List<JSONObject>) =
+                post(host, "sync", JSONObject().put("changes", JSONArray(changes)), token)
+            val reply =
+                try {
+                    send(commands)
+                } catch (e: IllegalStateException) {
+                    if (e.message != "HTTP 409") throw e
+                    for ((id, group) in
+                        commands.groupBy { it.getJSONObject("body").getString("id") }) {
+                        try {
+                            send(group)
+                        } catch (conflict: IllegalStateException) {
+                            if (conflict.message != "HTTP 409") throw conflict
+                            blocked.add(id)
+                        }
+                    }
+                    send(emptyList())
+                }
+            require(reply.has("projects") && reply.has("tasks"))
             serial.withLock {
                 val s = current()
                 check(s["id"] == profile)
-                val rest = s.rows("pending").drop(commands.size)
+                val drafts =
+                    s.rows("drafts") + s.rows("tasks").filter { it.getString("id") in blocked }
+                s.put("drafts", JSONArray(drafts))
+                val rest =
+                    s.rows("pending").drop(commands.size).filterNot {
+                        it.getJSONObject("body").getString("id") in blocked
+                    }
                 val local = s.rows("create").drop(original.rows("create").size)
                 val tasks = reply.rows("tasks").associateBy { it.getString("id") }.toMutableMap()
                 rest.map { it.getJSONObject("body") }.forEach { tasks[it.getString("id")] = it }

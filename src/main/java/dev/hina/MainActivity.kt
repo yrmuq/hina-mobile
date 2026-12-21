@@ -322,6 +322,22 @@ private fun Planner() {
                     Text(state.optString("login", text("Connect|Подключить")))
                 }
             }
+            state.rows("drafts").firstOrNull()?.let { task ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text("Conflict · draft|Конфликт · черновик") +
+                            " " +
+                            task.optString("title"),
+                        Modifier.weight(1f),
+                        maxLines = 2,
+                    )
+                    TextButton(
+                        onClick = { runEdit { store.keepCopy(profile, task.getString("id")) } }
+                    ) {
+                        Text(text("Save private copy|Сохранить личную копию"))
+                    }
+                }
+            }
             if (status != "")
                 Text(
                     status,
