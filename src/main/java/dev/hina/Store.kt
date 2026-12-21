@@ -1,0 +1,377 @@
+package dev.hina
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import androidx.work.*
+import java.net.URL
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import javax.crypto.*
+import javax.crypto.spec.GCMParameterSpec
+import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+
+fun uuid() = UUID.randomUUID().toString()
+
+fun JSONObject.copyJson() = JSONObject(toString())
+
+fun JSONArray.rows() = List(length()) { getJSONObject(it) }
+
+fun JSONObject.rows(key: String) = optJSONArray(key)?.rows().orEmpty()
+
+fun newSeed(): String {
+    val r = SecureRandom()
+    return (1..32).map { "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[r.nextInt(32)] }.joinToString("")
+}
+
+fun post(host: String, path: String, data: JSONObject, token: String = ""): JSONObject {
+    val url = URL(host)
+    require(
+        url.protocol == "https" && url.userInfo == null && url.query == null && url.ref == null
+    ) {
+        "HTTPS"
+    }
+    val c = URL(host.trimEnd('/') + "/api/v1/" + path).openConnection() as HttpsURLConnection
+    try {
+        c.instanceFollowRedirects = false
+        c.connectTimeout = 8000
+        c.readTimeout = 20000
+        c.requestMethod = "POST"
+        c.setRequestProperty("Content-Type", "application/json")
+        if (token.isNotBlank()) c.setRequestProperty("Authorization", "Bearer $token")
+        c.doOutput = true
+        c.outputStream.use { it.write(data.toString().toByteArray()) }
+        if (c.responseCode != 200) error("HTTP " + c.responseCode)
+        return JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+    } finally {
+        c.disconnect()
+    }
+}
+
+class Store(private val ctx: Context) {
+    companion object {
+        private val serial = Mutex()
+        private val network = Mutex()
+    }
+
+    private val db: SQLiteDatabase by lazy {
+        ctx.openOrCreateDatabase("hina.db", Context.MODE_PRIVATE, null).also {
+            it.execSQL("CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY, payload BLOB)")
+        }
+    }
+    private val key by lazy {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        ks.getKey("hina.v1", null) as? SecretKey
+            ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+                init(
+                    KeyGenParameterSpec.Builder(
+                            "hina.v1",
+                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                        )
+                        .setBlockModes("GCM")
+                        .setEncryptionPaddings("NoPadding")
+                        .build()
+                )
+                generateKey()
+            }
+    }
+
+    private fun read(id: String): JSONObject? =
+        db.rawQuery("SELECT payload FROM profiles WHERE id=?", arrayOf(id)).use {
+            if (!it.moveToFirst()) null
+            else {
+                val blob = it.getBlob(0)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob, 0, 12))
+                cipher.updateAAD(id.toByteArray())
+                JSONObject(String(cipher.doFinal(blob, 12, blob.size - 12)))
+            }
+        }
+
+    private fun save(id: String, value: JSONObject) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.updateAAD(id.toByteArray())
+        val blob = cipher.iv + cipher.doFinal(value.toString().toByteArray())
+        db.execSQL("INSERT OR REPLACE INTO profiles VALUES(?,?)", arrayOf(id, blob))
+    }
+
+    private fun active() = read("active")?.optString("id") ?: "local"
+
+    private fun current(): JSONObject {
+        val id = active()
+        return read(id)
+            ?: JSONObject(
+                """{"id":"local","projects":[{"name":"inbox","id":"inbox"},{"name":"date","id":"date"}],"tasks":[],"pending":[],"create":[]}"""
+            )
+    }
+
+    suspend fun load() = serial.withLock { current() }
+
+    suspend fun local() =
+        serial.withLock {
+            save("active", JSONObject().put("id", "local"))
+            current()
+        }
+
+    suspend fun login(host: String, data: JSONObject): JSONObject {
+        val result = post(host, "login", data)
+        return serial.withLock {
+            val id = result.getString("id")
+            val state =
+                read(id)
+                    ?: result
+                        .put("pending", JSONArray())
+                        .put("create", JSONArray())
+                        .put("tasks", JSONArray())
+                        .put("projects", JSONArray())
+            state.put("token", result.getString("token")).put("host", host)
+            save(id, state)
+            save("active", JSONObject().put("id", id))
+            state
+        }
+    }
+
+    suspend fun edit(profile: String, body: JSONObject, project: Boolean = false) =
+        serial.withLock {
+            val s = current()
+            check(profile == s.getString("id"))
+            val list = if (project) "projects" else "tasks"
+            var rows = s.rows(list)
+            val before = rows.firstOrNull { it["id"] == body["id"] }
+            if (
+                profile == "local" &&
+                    !project &&
+                    body.optBoolean("daily") &&
+                    body.optBoolean("done") &&
+                    before?.optBoolean("done") != true
+            ) {
+                val due = java.time.LocalDate.parse(body.getString("day"))
+                val next = maxOf(due, java.time.LocalDate.now()).plusDays(1)
+                val occurrence =
+                    body.copyJson().put("id", uuid()).put("day", next.toString()).put("done", false)
+                rows = rows + occurrence
+                schedule(ctx, profile, occurrence)
+            }
+            if (profile != "local") {
+                if (project) s.getJSONArray("create").put(body)
+                else
+                    s.getJSONArray("pending")
+                        .put(
+                            JSONObject()
+                                .put("body", body)
+                                .put("base", before)
+                                .put("mutation", uuid())
+                        )
+            }
+            s.put(list, JSONArray(listOf(body) + rows.filter { it["id"] != body["id"] }))
+            save(profile, s)
+            s
+        }
+
+    suspend fun importCalendar(profile: String, entries: List<Candidate>) =
+        serial.withLock {
+            val s = current()
+            check(profile == s["id"])
+            val exists = s.rows("tasks").map { it.getString("id") }.toSet()
+            val projects =
+                s.rows("projects").associate { it.getString("name") to it.getString("id") }
+            for (item in entries) {
+                val id = importedId(profile, item.uid)
+                if (id in exists) continue
+                val body =
+                    JSONObject()
+                        .put("id", id)
+                        .put("title", item.title)
+                        .put("day", item.day)
+                        .put("daily", item.daily)
+                        .put("done", item.done)
+                        .put("description", item.description)
+                        .put("url", item.url)
+                        .put(
+                            "project",
+                            projects.getValue(if (item.day.isEmpty()) "inbox" else "date"),
+                        )
+                require(
+                    item.title.toByteArray().size <= 2000 &&
+                        body.toString().toByteArray().size < 60000
+                )
+                s.getJSONArray("tasks").put(body)
+                if (profile != "local")
+                    s.getJSONArray("pending")
+                        .put(JSONObject().put("mutation", uuid()).put("body", body))
+            }
+            save(profile, s)
+            s
+        }
+
+    suspend fun share(profile: String, id: String, user: String) {
+        val s = load()
+        check(s["id"] == profile)
+        post(
+            s.getString("host"),
+            "projects",
+            JSONObject().put("project", id).put("share", user),
+            s.getString("token"),
+        )
+    }
+
+    suspend fun sync(): JSONObject =
+        network.withLock {
+            val original = load()
+            val profile = original.getString("id")
+            if (profile == "local") return@withLock original
+            val host = original.getString("host")
+            val token = original.getString("token")
+            original.rows("create").forEach { post(host, "projects", it, token) }
+            var bytes = 0
+            val commands =
+                original.rows("pending").take(100).takeWhile {
+                    bytes += it.toString().toByteArray().size
+                    bytes < 950000
+                }
+            val reply = post(host, "sync", JSONObject().put("changes", JSONArray(commands)), token)
+            serial.withLock {
+                val s = current()
+                check(s["id"] == profile)
+                val rest = s.rows("pending").drop(commands.size)
+                val local = s.rows("create").drop(original.rows("create").size)
+                val tasks = reply.rows("tasks").associateBy { it.getString("id") }.toMutableMap()
+                rest.map { it.getJSONObject("body") }.forEach { tasks[it.getString("id")] = it }
+                val previous = s.rows("tasks").associateBy { it.getString("id") }
+                s.put("pending", JSONArray(rest))
+                    .put("create", JSONArray(local))
+                    .put("tasks", JSONArray(tasks.values))
+                    .put("projects", JSONArray(local + reply.rows("projects")))
+                val last = s.optLong("last", -1)
+                val events = reply.rows("events")
+                s.put("last", maxOf(last, events.maxOfOrNull { it.getLong("id") } ?: 0L))
+                save(profile, s)
+                tasks.forEach { (id, t) ->
+                    if (
+                        t.optString("offset").isNotEmpty() &&
+                            previous[id]?.toString() != t.toString()
+                    )
+                        schedule(ctx, profile, t)
+                }
+                if (last >= 0)
+                    events
+                        .filter { it.getLong("id") > last }
+                        .forEach {
+                            val task = tasks[it.optString("task")] ?: return@forEach
+                            notify(
+                                ctx,
+                                it.getInt("id"),
+                                it.getString("actor") + " · " + it.getString("action"),
+                                task.optString("title"),
+                            )
+                        }
+                s
+            }
+        }
+}
+
+fun notify(ctx: Context, id: Int, title: String, body: String) {
+    val manager = ctx.getSystemService(NotificationManager::class.java)
+    if (!manager.areNotificationsEnabled()) return
+    manager.createNotificationChannel(
+        NotificationChannel("hina", "Hina", NotificationManager.IMPORTANCE_DEFAULT)
+    )
+    manager.notify(
+        id,
+        Notification.Builder(ctx, "hina")
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setVisibility(Notification.VISIBILITY_SECRET)
+            .setAutoCancel(true)
+            .build(),
+    )
+}
+
+class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork() =
+        withContext(Dispatchers.IO) {
+            try {
+                Store(applicationContext).sync()
+                Result.success()
+            } catch (e: Exception) {
+                if (runAttemptCount < 3) Result.retry() else Result.failure()
+            }
+        }
+}
+
+fun planSync(ctx: Context) {
+    WorkManager.getInstance(ctx)
+        .enqueueUniquePeriodicWork(
+            "sync",
+            ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
+                .setConstraints(
+                    Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                )
+                .build(),
+        )
+}
+
+fun schedule(ctx: Context, profile: String, task: JSONObject) {
+    val work = WorkManager.getInstance(ctx)
+    val key = profile + task.getString("id")
+    work.cancelUniqueWork(key)
+    if (task.optBoolean("done") || task.optBoolean("deleted")) return
+    val offset = task.optString("offset").toLongOrNull()?.takeIf { it in 0..5256000 } ?: return
+    val time = task.optString("time").ifBlank { "09:00" }
+    val date =
+        runCatching { java.time.LocalDateTime.parse(task.optString("day") + "T" + time) }
+            .getOrNull() ?: return
+    val whenDue =
+        date
+            .minusMinutes(offset)
+            .atZone(java.time.ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli()
+    if (whenDue < System.currentTimeMillis()) return
+    val request =
+        OneTimeWorkRequestBuilder<Reminder>()
+            .setInitialDelay(
+                (whenDue - System.currentTimeMillis()).coerceAtLeast(0),
+                TimeUnit.MILLISECONDS,
+            )
+            .setInputData(workDataOf("profile" to profile, "task" to task.getString("id")))
+            .build()
+    work.enqueueUniqueWork(key, ExistingWorkPolicy.REPLACE, request)
+}
+
+class Reminder(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork() =
+        withContext(Dispatchers.IO) {
+            val s = Store(applicationContext).load()
+            if (s["id"] == inputData.getString("profile"))
+                s.rows("tasks")
+                    .find {
+                        it["id"] == inputData.getString("task") &&
+                            !it.optBoolean("done") &&
+                            !it.optBoolean("deleted")
+                    }
+                    ?.let {
+                        notify(
+                            applicationContext,
+                            it.getString("id").hashCode(),
+                            "Hina",
+                            it.getString("title"),
+                        )
+                    }
+            Result.success()
+        }
+}

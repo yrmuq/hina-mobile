@@ -7,13 +7,13 @@
 ---
 
 > [!NOTE]
-> Hina is in design. This repository has no installable build yet.
+> Development build. Use a disposable profile for testing. There is no stable release.
 
 ---
 
-Hina Mobile is the planned Android client for the Hina task planner. The design uses Kotlin and Jetpack Compose with local task storage and reminders.
+Hina Mobile is an Android client for the Hina task planner. The design uses Kotlin and Jetpack Compose with local task storage and reminders.
 
-[Architecture and acceptance criteria](docs/architecture.md)
+[Development notes](docs/development.md) · [Architecture and acceptance criteria](docs/architecture.md)
 
 ---
 

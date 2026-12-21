@@ -1,0 +1,202 @@
+package dev.hina
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import java.io.*
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
+
+private const val LIMIT = 8 * 1024 * 1024
+
+private fun readBounded(stream: InputStream): ByteArray {
+    val result = ByteArrayOutputStream()
+    val buffer = ByteArray(16384)
+    while (true) {
+        val n = stream.read(buffer)
+        if (n < 0) break
+        require(result.size() + n <= LIMIT)
+        result.write(buffer, 0, n)
+    }
+    return result.toByteArray()
+}
+
+private fun photoRequest(s: JSONObject, path: String, bytes: ByteArray? = null): ByteArray {
+    val conn =
+        URL(s.getString("host").trimEnd('/') + "/api/v1/" + path).openConnection()
+            as HttpsURLConnection
+    try {
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 10000
+        conn.readTimeout = 20000
+        conn.setRequestProperty("Authorization", "Bearer " + s.getString("token"))
+        if (bytes != null) {
+            require(bytes.size <= LIMIT)
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setFixedLengthStreamingMode(bytes.size)
+            conn.outputStream.use { it.write(bytes) }
+        }
+        check(conn.responseCode == 200)
+        return conn.inputStream.use(::readBounded)
+    } finally {
+        conn.disconnect()
+    }
+}
+
+@Composable
+fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val list = task.rows("images")
+    val local = state.optString("id") == "local"
+    var message by remember { mutableStateOf("") }
+    var link by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val directory = File(ctx.filesDir, "pictures")
+    fun import(read: () -> ByteArray) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val entry =
+                    withContext(Dispatchers.IO) {
+                        val bytes = read()
+                        check(bytes.size <= LIMIT)
+                        if (local) {
+                            directory.mkdirs()
+                            val id = uuid()
+                            File(directory, id).writeBytes(bytes)
+                            JSONObject().put("local", id)
+                        } else {
+                            val project = java.util.UUID.fromString(task.getString("project"))
+                            JSONObject(String(photoRequest(state, "uploads/$project", bytes)))
+                        }
+                    }
+                change(JSONArray(list + entry))
+                message = ""
+            } catch (e: Exception) {
+                message =
+                    text(
+                        "Upload failed · JPEG, PNG or WebP up to 8 MiB|Не удалось добавить · JPEG, PNG или WebP до 8 МиБ"
+                    )
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val gallery =
+        rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            if (uri != null)
+                import {
+                    require(uri.scheme == "content")
+                    ctx.contentResolver.openInputStream(uri)!!.use(::readBounded)
+                }
+        }
+    val camera =
+        rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) {
+            bitmap: Bitmap? ->
+            if (bitmap != null)
+                import {
+                    ByteArrayOutputStream()
+                        .apply { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, this) }
+                        .toByteArray()
+                }
+        }
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        TextButton({ gallery.launch("image/*") }, enabled = !busy) {
+            Text(text("+ Gallery|+ Галерея"))
+        }
+        TextButton({ camera.launch(null) }, enabled = !busy) { Text(text("Camera|Камера")) }
+        if (busy) CircularProgressIndicator()
+    }
+    if (message != "") Text(message)
+    OutlinedTextField(
+        link,
+        { link = it },
+        label = { Text(text("Image URL|Ссылка на изображение")) },
+        singleLine = true,
+        trailingIcon = {
+            TextButton(
+                {
+                    change(JSONArray(list + JSONObject().put("url", link)))
+                    link = ""
+                },
+                enabled = link.startsWith("https://"),
+            ) {
+                Text("+")
+            }
+        },
+    )
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        list.forEachIndexed { i, p ->
+            Column(Modifier.width(150.dp)) {
+                val image by
+                    produceState<Bitmap?>(null, p.toString()) {
+                        value =
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                        val bytes =
+                                            when {
+                                                local && p.has("local") ->
+                                                    File(
+                                                            directory,
+                                                            java.util.UUID.fromString(
+                                                                    p.getString("local")
+                                                                )
+                                                                .toString(),
+                                                        )
+                                                        .readBytes()
+                                                !local && p.has("uploadId") ->
+                                                    photoRequest(
+                                                        state,
+                                                        "images/" +
+                                                            java.util.UUID.fromString(
+                                                                p.getString("uploadId")
+                                                            ),
+                                                    )
+                                                else -> return@runCatching null
+                                            }
+                                        val opts =
+                                            BitmapFactory.Options().apply {
+                                                inJustDecodeBounds = true
+                                            }
+                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                        require(
+                                            opts.outWidth.toLong() * opts.outHeight in 1..64000000L
+                                        )
+                                        opts.inJustDecodeBounds = false
+                                        opts.inSampleSize =
+                                            maxOf(1, opts.outWidth / 400, opts.outHeight / 400)
+                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                    }
+                                    .getOrNull()
+                            }
+                    }
+                image?.let { Image(it.asImageBitmap(), null, Modifier.size(138.dp)) }
+                    ?: Text(p.optString("url", "…"), maxLines = 3)
+                TextButton(
+                    { change(JSONArray(list.filterIndexed { j, _ -> i != j })) },
+                    enabled = !busy,
+                ) {
+                    Text(text("Remove|Убрать"))
+                }
+            }
+        }
+    }
+}

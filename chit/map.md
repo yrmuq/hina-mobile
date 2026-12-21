@@ -1,0 +1,2 @@
+- MainActivity.kt hosts Compose navigation, account and task forms. Store.kt serializes encrypted SQLite profiles, pending edits, sessions and scheduled WorkManager jobs.
+- Images.kt integrates the Android picker, camera preview and private image endpoints. CalendarImport.kt parses the supported VTODO subset.
