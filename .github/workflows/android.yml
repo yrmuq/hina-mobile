@@ -26,7 +26,7 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
-      - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
       - run: ./gradlew testDebugUnitTest assembleDebug
       - id: hash
         run: |
@@ -52,7 +52,7 @@ jobs:
           path: raw
           digest-mismatch: error
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
-      - run: sdkmanager "build-tools;35.0.0"
+      - run: sdkmanager "build-tools;36.0.0"
       - name: Sign development APK
         env:
           KEY: ${{ secrets.HINA_ANDROID_DEV_KEYSTORE }}
@@ -66,7 +66,7 @@ jobs:
           trap 'rm -f "$file"' EXIT
           chmod 600 "$file"
           printf '%s' "$KEY" | base64 -d > "$file"
-          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           "$signer" sign \
             --ks "$file" \
             --ks-key-alias hina-dev \
