@@ -36,7 +36,7 @@ private fun readBounded(stream: InputStream): ByteArray {
     return result.toByteArray()
 }
 
-private fun photoRequest(s: JSONObject, path: String, bytes: ByteArray? = null): ByteArray {
+internal fun photoRequest(s: JSONObject, path: String, bytes: ByteArray? = null): ByteArray {
     val conn =
         URL(s.getString("host").trimEnd('/') + "/api/v1/" + path).openConnection()
             as HttpsURLConnection
@@ -63,6 +63,8 @@ private fun photoRequest(s: JSONObject, path: String, bytes: ByteArray? = null):
 fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val store = remember { Store(ctx.applicationContext) }
+    val profile = state.getString("id")
     val list = task.rows("images")
     val local = state.optString("id") == "local"
     var message by remember { mutableStateOf("") }
@@ -78,15 +80,15 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                     withContext(Dispatchers.IO) {
                         val bytes = read()
                         check(bytes.size <= LIMIT)
-                        if (local) {
-                            directory.mkdirs()
-                            val id = uuid()
-                            File(directory, id).writeBytes(bytes)
-                            JSONObject().put("local", id)
-                        } else {
-                            val project = java.util.UUID.fromString(task.getString("project"))
-                            JSONObject(String(photoRequest(state, "uploads/$project", bytes)))
-                        }
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        require(
+                            bounds.outMimeType in setOf("image/jpeg", "image/png", "image/webp") &&
+                                bounds.outWidth in 1..8192 &&
+                                bounds.outHeight in 1..8192 &&
+                                bounds.outWidth.toLong() * bounds.outHeight <= 16000000
+                        )
+                        JSONObject().put("staged", store.stage(profile, bytes))
                     }
                 change(JSONArray(list + entry))
                 message = ""
@@ -108,21 +110,41 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                     ctx.contentResolver.openInputStream(uri)!!.use(::readBounded)
                 }
         }
+    val cameraFile = File(File(ctx.cacheDir, "hina-camera").apply { mkdirs() }, "capture.jpg")
     val camera =
-        rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) {
-            bitmap: Bitmap? ->
-            if (bitmap != null)
+        rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+            if (ok)
                 import {
-                    ByteArrayOutputStream()
-                        .apply { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, this) }
-                        .toByteArray()
+                    try {
+                        cameraFile.inputStream().use(::readBounded)
+                    } finally {
+                        cameraFile.delete()
+                    }
                 }
+            else cameraFile.delete()
         }
     Row(Modifier.horizontalScroll(rememberScrollState())) {
         TextButton({ gallery.launch("image/*") }, enabled = !busy) {
             Text(text("+ Gallery|+ Галерея"))
         }
-        TextButton({ camera.launch(null) }, enabled = !busy) { Text(text("Camera|Камера")) }
+        TextButton(
+            {
+                runCatching {
+                        cameraFile.delete()
+                        camera.launch(
+                            androidx.core.content.FileProvider.getUriForFile(
+                                ctx,
+                                ctx.packageName + ".camera",
+                                cameraFile,
+                            )
+                        )
+                    }
+                    .onFailure { message = text("Camera unavailable|Камера недоступна") }
+            },
+            enabled = !busy,
+        ) {
+            Text(text("Camera|Камера"))
+        }
         if (busy) CircularProgressIndicator()
     }
     if (message != "") Text(message)
@@ -153,6 +175,8 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                                 runCatching {
                                         val bytes =
                                             when {
+                                                p.has("staged") ->
+                                                    store.staged(profile, p.getString("staged"))
                                                 local && p.has("local") ->
                                                     File(
                                                             directory,
@@ -163,8 +187,8 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                                                         )
                                                         .readBytes()
                                                 !local && p.has("uploadId") ->
-                                                    photoRequest(
-                                                        state,
+                                                    store.picture(
+                                                        profile,
                                                         "images/" +
                                                             java.util.UUID.fromString(
                                                                 p.getString("uploadId")

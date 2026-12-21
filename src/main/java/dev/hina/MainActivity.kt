@@ -25,14 +25,15 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.*
-import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         planSync(this)
         if (android.os.Build.VERSION.SDK_INT >= 33)
@@ -143,7 +144,9 @@ private fun Planner() {
                 status = ""
             } catch (e: Exception) {
                 status =
-                    if (e.message == "HTTP 409")
+                    if (e.message == "HTTP 401")
+                        text("Session expired. Sign in again.|Сессия истекла. Войди снова.")
+                    else if (e.message == "HTTP 409")
                         text("Conflict · local draft kept|Конфликт · локальная версия сохранена")
                     else
                         text("Offline · retry|Нет связи · повторить") +
@@ -349,6 +352,7 @@ private fun Planner() {
                     Account(
                         online,
                         { runEdit { store.local() } },
+                        { runEdit { store.logout() } },
                         { host, c -> runEdit { store.login(host, c) } },
                     )
                 "project" -> {
@@ -517,7 +521,15 @@ private fun Planner() {
                                         val count =
                                             if (late && t.optBoolean("daily"))
                                                 " ×" +
-                                                    ChronoUnit.DAYS.between(day.realDate(), today)
+                                                    missed(
+                                                        LocalDate.parse(day),
+                                                        today,
+                                                        t.optString("repeat"),
+                                                        t.optInt(
+                                                            "anchorDay",
+                                                            LocalDate.parse(day).dayOfMonth,
+                                                        ),
+                                                    )
                                             else ""
                                         val sub =
                                             listOf(
@@ -552,7 +564,15 @@ private fun Planner() {
 }
 
 @Composable
-private fun Account(online: Boolean, local: () -> Unit, login: (String, JSONObject) -> Unit) {
+private fun Account(
+    online: Boolean,
+    local: () -> Unit,
+    logout: () -> Unit,
+    login: (String, JSONObject) -> Unit,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val direct by DirectSync.running.collectAsState()
+    val service = android.content.Intent(context, DirectSync::class.java)
     var host by remember { mutableStateOf("https://") }
     var name by remember { mutableStateOf("") }
     var pw by remember { mutableStateOf("") }
@@ -586,8 +606,45 @@ private fun Account(online: Boolean, local: () -> Unit, login: (String, JSONObje
         ) {
             Text(text("Connect|Подключиться"))
         }
+        if (online) {
+            TextButton(
+                onClick = {
+                    if (direct) context.stopService(service)
+                    else
+                        runCatching { context.startForegroundService(service) }
+                            .onFailure {
+                                android.widget.Toast.makeText(
+                                        context,
+                                        text(
+                                            "Unavailable. Periodic sync continues.|Недоступно. Периодическая синхронизация продолжится."
+                                        ),
+                                        android.widget.Toast.LENGTH_LONG,
+                                    )
+                                    .show()
+                            }
+                }
+            ) {
+                Text(
+                    if (direct) text("Stop direct sync|Остановить прямую синхронизацию")
+                    else text("Start direct sync|Включить прямую синхронизацию")
+                )
+            }
+            TextButton(
+                onClick = {
+                    context.stopService(service)
+                    logout()
+                }
+            ) {
+                Text(text("Sign out on this device|Выйти на этом устройстве"))
+            }
+        }
         if (online)
-            TextButton(onClick = local) {
+            TextButton(
+                onClick = {
+                    context.stopService(service)
+                    local()
+                }
+            ) {
                 Text(text("Open local profile|Открыть локальный профиль"))
             }
     }
@@ -681,11 +738,73 @@ private fun Edit(
             (1..4).forEach { i ->
                 FilterChip(b.optInt("priority", 4) == i, { set("priority", i) }, { Text("P$i") })
             }
-            FilterChip(
-                b.optBoolean("daily"),
-                { set("daily", !b.optBoolean("daily")) },
-                { Text(text("Daily|Ежедневно")) },
-            )
+        }
+        Strip {
+            for ((period, caption) in
+                listOf(
+                    "" to "Once|Один раз",
+                    "daily" to "Daily|Ежедневно",
+                    "weekly" to "Weekly|Еженедельно",
+                    "monthly" to "Monthly|Ежемесячно",
+                    "yearly" to "Yearly|Ежегодно",
+                )) {
+                val active =
+                    if (b.optBoolean("daily")) b.optString("repeat").ifBlank { "daily" } else ""
+                FilterChip(
+                    active == period,
+                    {
+                        set("repeat", period)
+                        set("daily", period != "")
+                    },
+                    { Text(text(caption)) },
+                )
+            }
+        }
+        var child by remember { mutableStateOf("") }
+        val children = b.rows("subtasks")
+        children.forEachIndexed { i, item ->
+            Row {
+                Checkbox(
+                    item.optBoolean("done"),
+                    { done ->
+                        set(
+                            "subtasks",
+                            JSONArray(
+                                children.mapIndexed { j, t ->
+                                    if (i == j) t.copyJson().put("done", done) else t
+                                }
+                            ),
+                        )
+                    },
+                )
+                Text(item.getString("title"), Modifier.weight(1f).padding(top = 10.dp))
+                TextButton({
+                    set("subtasks", JSONArray(children.filterIndexed { j, _ -> j != i }))
+                }) {
+                    Text("×")
+                }
+            }
+        }
+        Row {
+            Box(Modifier.weight(1f)) { Field("Subtask|Подзадача", child) { child = it.take(256) } }
+            TextButton(
+                {
+                    set(
+                        "subtasks",
+                        JSONArray(
+                            children +
+                                JSONObject()
+                                    .put("id", uuid())
+                                    .put("title", child.trim())
+                                    .put("done", false)
+                        ),
+                    )
+                    child = ""
+                },
+                enabled = child.isNotBlank() && children.size < 100,
+            ) {
+                Text("+")
+            }
         }
         Field("Description|Описание", b.optString("description"), lines = 3) {
             set("description", it)
@@ -701,7 +820,19 @@ private fun Edit(
                 (b.optString("time") == "" ||
                     runCatching { LocalTime.parse(b.optString("time")) }.isSuccess)
         Strip {
-            Button(onClick = { save(b) }, enabled = enabled) { Text(text("Save|Сохранить")) }
+            Button(
+                onClick = {
+                    if (
+                        t.optString("day") != b.optString("day") ||
+                            t.optString("repeat") != b.optString("repeat")
+                    )
+                        b.put("anchorDay", b.optString("day").realDate()?.dayOfMonth ?: 1)
+                    save(b)
+                },
+                enabled = enabled,
+            ) {
+                Text(text("Save|Сохранить"))
+            }
             if (t.has("title"))
                 TextButton(
                     onClick = { save(t.copyJson().put("deleted", !t.optBoolean("deleted"))) }

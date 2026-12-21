@@ -1,2 +1,3 @@
 - MainActivity.kt hosts Compose navigation, account and task forms. Store.kt serializes encrypted SQLite profiles, pending edits, sessions and scheduled WorkManager jobs.
-- Images.kt integrates the Android picker, camera preview and private image endpoints. CalendarImport.kt parses the supported VTODO subset.
+- Images.kt integrates the Android picker, full-resolution camera capture and private image endpoints. CalendarImport.kt parses the supported VTODO subset.
+- DirectSync.kt runs optional authenticated foreground long polling with a user-visible stop action. Repeats.kt contains calendar arithmetic for local tasks.

@@ -125,28 +125,30 @@ class Store(private val ctx: Context) {
             current()
         }
 
-    suspend fun login(host: String, data: JSONObject): JSONObject {
-        val result = post(host, "login", data)
-        return serial.withLock {
-            val actor = UUID.fromString(result.getString("id")).toString()
-            val id = host.trimEnd('/') + "|" + actor
-            require(result.getString("token").length == 64)
-            val state =
-                read(id)
-                    ?: read(actor)?.takeIf {
-                        it.optString("host").trimEnd('/') == host.trimEnd('/')
-                    }
-                    ?: result
-                        .put("pending", JSONArray())
-                        .put("create", JSONArray())
-                        .put("tasks", JSONArray())
-                        .put("projects", JSONArray())
-            state.put("id", id).put("token", result.getString("token")).put("host", host)
-            save(id, state)
-            save("active", JSONObject().put("id", id))
-            state
+    suspend fun login(host: String, data: JSONObject): JSONObject =
+        network.withLock {
+            val result = post(host, "login", data.put("device", "Android"))
+            serial.withLock {
+                val actor = UUID.fromString(result.getString("id")).toString()
+                val id = host.trimEnd('/') + "|" + actor
+                require(result.getString("token").length == 64)
+                val state =
+                    read(id)
+                        ?: read(actor)?.takeIf {
+                            it.optString("host").trimEnd('/') == host.trimEnd('/')
+                        }
+                        ?: result
+                            .put("pending", JSONArray())
+                            .put("create", JSONArray())
+                            .put("tasks", JSONArray())
+                            .put("projects", JSONArray())
+                state.put("id", id).put("host", host)
+                credentials(state, result)
+                save(id, state)
+                save("active", JSONObject().put("id", id))
+                state
+            }
         }
-    }
 
     suspend fun edit(profile: String, body: JSONObject, project: Boolean = false) =
         serial.withLock {
@@ -163,9 +165,14 @@ class Store(private val ctx: Context) {
                     before?.optBoolean("done") != true
             ) {
                 val due = java.time.LocalDate.parse(body.getString("day"))
-                val next = maxOf(due, java.time.LocalDate.now()).plusDays(1)
+                val period = body.optString("repeat")
+                val anchor = body.optInt("anchorDay", due.dayOfMonth)
+                val count = missed(due, java.time.LocalDate.now().plusDays(1), period, anchor)
+                val next = repeatDay(due, period, maxOf(1, count), anchor)
                 val occurrence =
                     body.copyJson().put("id", uuid()).put("day", next.toString()).put("done", false)
+                occurrence.put("anchorDay", anchor)
+                occurrence.rows("subtasks").forEach { it.put("done", false) }
                 rows = rows + occurrence
                 schedule(ctx, profile, occurrence)
             }
@@ -249,20 +256,156 @@ class Store(private val ctx: Context) {
             s
         }
 
-    suspend fun share(profile: String, id: String, user: String) {
-        val s = load()
-        check(s["id"] == profile)
-        post(
-            s.getString("host"),
-            "projects",
-            JSONObject().put("project", id).put("share", user),
-            s.getString("token"),
-        )
+    private fun credentials(state: JSONObject, result: JSONObject) {
+        for (k in listOf("token", "refresh")) {
+            val secret = result.getString(k)
+            require(secret.length == 64)
+            state.put(k, secret)
+        }
+        state.put("renewAt", System.currentTimeMillis() + 720000L)
     }
+
+    // Only the network mutex holder may rotate. Never overwrite edits made during the request.
+    private suspend fun authorized(): JSONObject {
+        val s = load()
+        val id = s.getString("id")
+        if (id == "local" || (s.optLong("renewAt") - System.currentTimeMillis()) in 1..720000L)
+            return s
+        if (!s.has("refresh")) error("HTTP 401")
+        val reply =
+            post(
+                s.getString("host"),
+                "refresh",
+                JSONObject().put("refresh", s.getString("refresh")),
+            )
+        check(id.endsWith("|" + reply.getString("id")))
+        return serial.withLock {
+            val current = checkNotNull(read(id))
+            credentials(current, reply)
+            save(id, current)
+            check(active() == id)
+            current
+        }
+    }
+
+    suspend fun picture(profile: String, path: String): ByteArray =
+        network.withLock {
+            val s = authorized()
+            check(profile == s.getString("id"))
+            photoRequest(s, path)
+        }
+
+    suspend fun stage(profile: String, bytes: ByteArray): String =
+        serial.withLock {
+            val id = uuid()
+            val file = java.io.File(ctx.filesDir, "pictures").apply { mkdirs() }.resolve(id)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            cipher.updateAAD("$profile|$id".toByteArray())
+            file.outputStream().use {
+                it.write(cipher.iv)
+                it.write(cipher.doFinal(bytes))
+            }
+            id
+        }
+
+    fun staged(profile: String, raw: String): ByteArray {
+        val id = UUID.fromString(raw).toString()
+        val blob = java.io.File(ctx.filesDir, "pictures/$id").readBytes()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob, 0, 12))
+        cipher.updateAAD("$profile|$id".toByteArray())
+        return cipher.doFinal(blob, 12, blob.size - 12)
+    }
+
+    // Keep mappings durable so sending an offline mutation twice yields the same payload.
+    private suspend fun prepare(s: JSONObject, command: JSONObject): JSONObject {
+        val profile = s.getString("id")
+        val out = command.copyJson()
+        for (field in listOf("base", "body")) {
+            val task = out.optJSONObject(field) ?: continue
+            val images = task.optJSONArray("images") ?: continue
+            for (i in 0 until images.length()) {
+                val image = images.getJSONObject(i)
+                if (!image.has("staged")) continue
+                val id = UUID.fromString(image.getString("staged")).toString()
+                val project = UUID.fromString(task.getString("project")).toString()
+                val cache = "uploaded|$profile|$project|$id"
+                val ref =
+                    serial.withLock { read(cache) }
+                        ?: run {
+                            val uploaded =
+                                JSONObject(
+                                    String(photoRequest(s, "uploads/$project", staged(profile, id)))
+                                )
+                            UUID.fromString(uploaded.getString("uploadId"))
+                            serial.withLock { save(cache, uploaded) }
+                            uploaded
+                        }
+                images.put(i, ref)
+            }
+        }
+        return out
+    }
+
+    suspend fun share(profile: String, id: String, user: String) =
+        network.withLock {
+            val s = authorized()
+            check(s["id"] == profile)
+            post(
+                s.getString("host"),
+                "projects",
+                JSONObject().put("project", id).put("share", user),
+                s.getString("token"),
+            )
+        }
+
+    suspend fun awaitUpdate(): Boolean {
+        // Do not block edits, refreshes or foreground pulls while the server waits.
+        val s = network.withLock { authorized() }
+        if (
+            s.optString("id") == "local" ||
+                s.rows("pending").isNotEmpty() ||
+                s.rows("create").isNotEmpty()
+        )
+            return true
+        val result =
+            post(
+                s.getString("host"),
+                "watch",
+                JSONObject().put("cursor", s.optLong("cursor", -1)),
+                s.getString("token"),
+            )
+        return result.getBoolean("changed")
+    }
+
+    suspend fun logout(): JSONObject =
+        network.withLock {
+            val s =
+                try {
+                    authorized()
+                } catch (e: IllegalStateException) {
+                    if (e.message == "HTTP 401") load() else throw e
+                }
+            val id = s.getString("id")
+            if (id != "local") {
+                try {
+                    post(s.getString("host"), "logout", JSONObject(), s.getString("token"))
+                } catch (e: IllegalStateException) {
+                    if (e.message != "HTTP 401") throw e
+                }
+                serial.withLock {
+                    val stored = checkNotNull(read(id))
+                    for (k in listOf("token", "refresh", "renewAt")) stored.remove(k)
+                    save(id, stored)
+                }
+            }
+            local()
+        }
 
     suspend fun sync(): JSONObject =
         network.withLock {
-            val original = load()
+            val original = authorized()
             val profile = original.getString("id")
             if (profile == "local") return@withLock original
             val host = original.getString("host")
@@ -274,16 +417,17 @@ class Store(private val ctx: Context) {
                     bytes += it.toString().toByteArray().size
                     bytes < 950000
                 }
+            val prepared = commands.map { prepare(original, it) }
             val blocked = mutableSetOf<String>()
             fun send(changes: List<JSONObject>) =
                 post(host, "sync", JSONObject().put("changes", JSONArray(changes)), token)
             val reply =
                 try {
-                    send(commands)
+                    send(prepared)
                 } catch (e: IllegalStateException) {
                     if (e.message != "HTTP 409") throw e
                     for ((id, group) in
-                        commands.groupBy { it.getJSONObject("body").getString("id") }) {
+                        prepared.groupBy { it.getJSONObject("body").getString("id") }) {
                         try {
                             send(group)
                         } catch (conflict: IllegalStateException) {
@@ -312,6 +456,7 @@ class Store(private val ctx: Context) {
                     .put("create", JSONArray(local))
                     .put("tasks", JSONArray(tasks.values))
                     .put("projects", JSONArray(local + reply.rows("projects")))
+                s.put("cursor", reply.getLong("cursor"))
                 val last = s.optLong("last", -1)
                 val events = reply.rows("events")
                 s.put("last", maxOf(last, events.maxOfOrNull { it.getLong("id") } ?: 0L))
