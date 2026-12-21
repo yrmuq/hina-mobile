@@ -16,16 +16,29 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.*
@@ -193,6 +206,61 @@ private fun Field(
 }
 
 @Composable
+private fun SortIcon(tint: Color = LocalContentColor.current) {
+    Canvas(Modifier.size(22.dp)) {
+        val stroke = 2.dp.toPx()
+        val y1 = size.height * 0.25f
+        val y2 = size.height * 0.50f
+        val y3 = size.height * 0.75f
+        drawLine(tint, Offset(size.width * 0.12f, y1), Offset(size.width * 0.88f, y1), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(size.width * 0.12f, y2), Offset(size.width * 0.65f, y2), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(size.width * 0.12f, y3), Offset(size.width * 0.42f, y3), stroke, StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun DrawerRow(
+    selected: Boolean,
+    onClick: () -> Unit,
+    badge: String? = null,
+    indent: Boolean = false,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val bg = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent
+    val fg = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(vertical = 1.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(
+                start = if (indent) 26.dp else 10.dp,
+                end = 10.dp,
+                top = 7.dp,
+                bottom = 7.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CompositionLocalProvider(LocalContentColor provides fg) {
+            Row(
+                Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                content = content,
+            )
+            if (!badge.isNullOrEmpty()) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    badge,
+                    fontSize = 12.sp,
+                    color = if (selected) fg else MaterialTheme.colorScheme.outline,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun Strip(content: @Composable RowScope.() -> Unit) {
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -222,7 +290,9 @@ private fun Planner(
     var screen by remember { mutableStateOf("list") }
     var view by remember { mutableStateOf("today") }
     var query by remember { mutableStateOf("") }
-    var quickTitle by remember { mutableStateOf("") }
+    var searchOpen by remember { mutableStateOf(false) }
+    var sortMenuOpen by remember { mutableStateOf(false) }
+    var projectMenuOpen by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf(JSONObject()) }
     var status by remember { mutableStateOf("") }
     var infoBanner by remember { mutableStateOf("") }
@@ -326,9 +396,14 @@ private fun Planner(
         }
     }
 
-    BackHandler(enabled = screen != "list") {
-        screen = "list"
-        status = ""
+    BackHandler(enabled = screen != "list" || searchOpen) {
+        if (searchOpen) {
+            searchOpen = false
+            query = ""
+        } else {
+            screen = "list"
+            status = ""
+        }
     }
 
     var preview by remember { mutableStateOf<Preview?>(null) }
@@ -442,36 +517,92 @@ private fun Planner(
         }
 
     val drawerContent: @Composable () -> Unit = {
-        ModalDrawerSheet(Modifier.width(280.dp)) {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-                Text(
-                    "Hina",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                )
+        ModalDrawerSheet(Modifier.width(276.dp)) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 8.dp, end = 0.dp, top = 4.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Hina",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    IconButton(
+                        onClick = { if (online) refresh() },
+                        enabled = online && !busy,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Refresh,
+                            contentDescription = text("Sync|Синхронизация"),
+                            modifier = Modifier.size(20.dp),
+                            tint =
+                                if (online) MaterialTheme.colorScheme.onSurfaceVariant
+                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+                        )
+                    }
+                    val pendingCount = state.rows("pending").size
+                    if (online && pendingCount > 0) {
+                        Text(
+                            pendingCount.toString(),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    IconButton(
+                        onClick = {
+                            screen = "settings"
+                            searchOpen = false
+                            query = ""
+                            scope.launch { drawerState.close() }
+                        },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Settings,
+                            contentDescription = text("Settings|Настройки"),
+                            modifier = Modifier.size(21.dp),
+                            tint =
+                                if (screen == "settings") MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 tabs.forEach { item ->
                     val cnt = tasks.count { matchesView(it, item) }
-                    NavigationDrawerItem(
-                        label = { Text(label(item)) },
-                        badge = { if (cnt > 0 && item != "completed") Text(cnt.toString()) },
-                        selected = screen == "list" && view == item,
+                    val isSel = screen == "list" && view == item
+                    DrawerRow(
+                        selected = isSel,
+                        badge = if (cnt > 0 && item != "completed") cnt.toString() else null,
                         onClick = {
                             view = item
                             query = ""
+                            searchOpen = false
                             screen = "list"
                             scope.launch { drawerState.close() }
                         },
-                    )
+                    ) {
+                        Text(
+                            label(item),
+                            fontSize = 14.sp,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                HorizontalDivider(Modifier.padding(vertical = 6.dp))
                 Text(
                     text("PROJECTS|ПРОЕКТЫ"),
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
                 )
                 val visibleProjects = projects.filterNot(::isHidden)
                 val topProjects = visibleProjects.filter { it.optString("parent").isBlank() }
@@ -480,88 +611,135 @@ private fun Planner(
                     val children = visibleProjects.filter { it.optString("parent") == pid }
                     val isCollapsed = collapsed[pid] == true
                     val cnt = tasks.count { matchesView(it, pid) }
-                    NavigationDrawerItem(
-                        label = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (children.isNotEmpty()) {
-                                    Text(
-                                        if (isCollapsed) "▸ " else "▾ ",
-                                        Modifier.clickable { collapsed[pid] = !isCollapsed },
-                                    )
-                                }
-                                Text("${p.optString("icon")} ${p.optString("name")}")
-                            }
-                        },
-                        badge = { if (cnt > 0) Text(cnt.toString()) },
-                        selected = screen == "list" && view == pid,
+                    val isSel = screen == "list" && view == pid
+                    DrawerRow(
+                        selected = isSel,
+                        badge = if (cnt > 0) cnt.toString() else null,
                         onClick = {
                             view = pid
                             query = ""
+                            searchOpen = false
                             screen = "list"
                             scope.launch { drawerState.close() }
                         },
-                    )
+                    ) {
+                        if (children.isNotEmpty()) {
+                            Text(
+                                if (isCollapsed) "▸ " else "▾ ",
+                                fontSize = 13.sp,
+                                modifier = Modifier.clickable { collapsed[pid] = !isCollapsed },
+                            )
+                        }
+                        parseColorHex(p.optString("color"))?.let { col ->
+                            Box(Modifier.size(7.dp).background(col, CircleShape))
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            "${p.optString("icon")} ${p.optString("name")}",
+                            fontSize = 14.sp,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (!isCollapsed) {
                         children.forEach { ch ->
                             val cid = ch.getString("id")
                             val ccnt = tasks.count { matchesView(it, cid) }
-                            NavigationDrawerItem(
-                                label = { Text("    ${ch.optString("icon")} ${ch.optString("name")}") },
-                                badge = { if (ccnt > 0) Text(ccnt.toString()) },
-                                selected = screen == "list" && view == cid,
+                            val chSel = screen == "list" && view == cid
+                            DrawerRow(
+                                selected = chSel,
+                                indent = true,
+                                badge = if (ccnt > 0) ccnt.toString() else null,
                                 onClick = {
                                     view = cid
                                     query = ""
+                                    searchOpen = false
                                     screen = "list"
                                     scope.launch { drawerState.close() }
                                 },
+                            ) {
+                                parseColorHex(ch.optString("color"))?.let { col ->
+                                    Box(Modifier.size(6.dp).background(col, CircleShape))
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text(
+                                    "${ch.optString("icon")} ${ch.optString("name")}",
+                                    fontSize = 14.sp,
+                                    fontWeight = if (chSel) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+                DrawerRow(
+                    selected = false,
+                    onClick = {
+                        draft = JSONObject().put("icon", "📂").put("color", "")
+                        screen = "project"
+                        searchOpen = false
+                        query = ""
+                        scope.launch { drawerState.close() }
+                    },
+                ) {
+                    Text(
+                        text("+ New project|+ Новый проект"),
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (tagCounts.isNotEmpty()) {
+                    HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                    Text(
+                        text("TAGS|ТЕГИ"),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+                    )
+                    tagCounts.forEach { (tg, cnt) ->
+                        val key = "tag:$tg"
+                        val tgSel = screen == "list" && view == key
+                        DrawerRow(
+                            selected = tgSel,
+                            badge = cnt.toString(),
+                            onClick = {
+                                view = key
+                                query = ""
+                                searchOpen = false
+                                screen = "list"
+                                scope.launch { drawerState.close() }
+                            },
+                        ) {
+                            Text(
+                                "#$tg",
+                                fontSize = 14.sp,
+                                fontWeight = if (tgSel) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
-                TextButton(
-                    onClick = {
-                        draft = JSONObject().put("icon", "📂").put("color", "")
-                        screen = "project"
-                        scope.launch { drawerState.close() }
-                    }
-                ) { Text(text("+ New project|+ Новый проект")) }
-                if (tagCounts.isNotEmpty()) {
-                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                    Text(
-                        text("TAGS|ТЕГИ"),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                    )
-                    tagCounts.forEach { (tg, cnt) ->
-                        val key = "tag:$tg"
-                        NavigationDrawerItem(
-                            label = { Text("#$tg") },
-                            badge = { Text(cnt.toString()) },
-                            selected = screen == "list" && view == key,
-                            onClick = {
-                                view = key
-                                query = ""
-                                screen = "list"
-                                scope.launch { drawerState.close() }
-                            },
-                        )
-                    }
-                }
-                HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                NavigationDrawerItem(
-                    label = { Text(text("⚙ Settings|⚙ Настройки")) },
-                    selected = screen == "settings",
-                    onClick = {
-                        screen = "settings"
-                        scope.launch { drawerState.close() }
-                    },
-                )
             }
         }
     }
+
+    val listTitle =
+        current?.let { "${it.optString("icon")} ${it.optString("name")}" }
+            ?: if (view.startsWith("tag:")) "#${view.removePrefix("tag:")}" else label(view)
+
+    val screenTitle =
+        when (screen) {
+            "settings" -> text("Settings|Настройки")
+            "project" -> text("New project|Новый проект")
+            "edit_project" -> text("Edit project|Изменить проект")
+            "share" -> text("Share|Поделиться")
+            "edit" -> text("Task|Задача")
+            else -> listTitle
+        }
 
     val mainScaffold: @Composable () -> Unit = {
         Scaffold(
@@ -597,30 +775,179 @@ private fun Planner(
             }
         ) { pad ->
             Column(Modifier.padding(pad).imePadding().padding(horizontal = 14.dp).fillMaxSize()) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    if (!isTablet && screen == "list") {
-                        TextButton(onClick = { scope.launch { drawerState.open() } }) {
-                            Text("☰", fontSize = 22.sp)
-                        }
-                    }
-                    Text(
-                        if (screen == "list") "Hina" else "‹  " + text("Back|Назад"),
-                        Modifier.clickable {
-                                screen = "list"
-                                status = ""
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (screen == "list" && searchOpen) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text(text("Search all tasks|Поиск по задачам")) },
+                            singleLine = true,
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Search, contentDescription = null)
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        query = ""
+                                        searchOpen = false
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = text("Close|Закрыть"),
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                    } else {
+                        if (screen == "list") {
+                            if (!isTablet) {
+                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                    Icon(
+                                        Icons.Rounded.Menu,
+                                        contentDescription = text("Menu|Меню"),
+                                    )
+                                }
                             }
-                            .padding(vertical = 12.dp),
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 20.sp,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    if (online)
-                        TextButton(onClick = { refresh() }, enabled = !busy) {
-                            Text(if (busy) "…" else "↻ " + state.rows("pending").size)
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    screen = "list"
+                                    status = ""
+                                }
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = text("Back|Назад"),
+                                )
+                            }
                         }
-                    TextButton(onClick = { screen = "settings" }) {
-                        Text(state.optString("login", text("Settings|Настройки")))
+                        Text(
+                            screenTitle,
+                            Modifier.weight(1f).padding(start = if (screen == "list" && isTablet) 4.dp else 0.dp),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            fontSize = 20.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (screen == "list") {
+                            IconButton(onClick = { searchOpen = true }) {
+                                Icon(
+                                    Icons.Rounded.Search,
+                                    contentDescription = text("Search|Поиск"),
+                                )
+                            }
+                            Box {
+                                IconButton(onClick = { sortMenuOpen = true }) {
+                                    SortIcon(MaterialTheme.colorScheme.onBackground)
+                                }
+                                DropdownMenu(
+                                    expanded = sortMenuOpen,
+                                    onDismissRequest = { sortMenuOpen = false },
+                                ) {
+                                    listOf(
+                                        "manual" to "Manual|Вручную",
+                                        "date" to "By date|По дате",
+                                        "priority" to "By priority|По приоритету",
+                                        "title" to "By title|По названию",
+                                    ).forEach { (mode, lbl) ->
+                                        DropdownMenuItem(
+                                            text = { Text(text(lbl)) },
+                                            trailingIcon =
+                                                if (sortMode == mode) {
+                                                    { Icon(Icons.Rounded.Check, contentDescription = null) }
+                                                } else null,
+                                            onClick = {
+                                                sortMenuOpen = false
+                                                runEdit(false) {
+                                                    store.patchPreferences(JSONObject().put("sortMode", mode))
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            if (current != null) {
+                                Box {
+                                    IconButton(onClick = { projectMenuOpen = true }) {
+                                        Icon(
+                                            Icons.Rounded.MoreVert,
+                                            contentDescription = text("Project actions|Действия проекта"),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = projectMenuOpen,
+                                        onDismissRequest = { projectMenuOpen = false },
+                                    ) {
+                                        if (!current.optBoolean("shared")) {
+                                            val showDone = current.optBoolean("showCompleted")
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        if (showDone) text("Hide completed|Скрыть выполненные")
+                                                        else text("Show completed|Показать выполненные")
+                                                    )
+                                                },
+                                                onClick = {
+                                                    projectMenuOpen = false
+                                                    runEdit(false) {
+                                                        store.patchProject(
+                                                            view,
+                                                            JSONObject().put("showCompleted", !showDone),
+                                                        )
+                                                    }
+                                                },
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text(text("Edit project|Изменить проект")) },
+                                            onClick = {
+                                                projectMenuOpen = false
+                                                draft = current.copyJson()
+                                                screen = "edit_project"
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(text("+ Subproject|+ Подпроект")) },
+                                            onClick = {
+                                                projectMenuOpen = false
+                                                draft = JSONObject().put("icon", "📂").put("color", "")
+                                                screen = "project"
+                                            },
+                                        )
+                                        if (online) {
+                                            DropdownMenuItem(
+                                                text = { Text(text("Share|Поделиться")) },
+                                                onClick = {
+                                                    projectMenuOpen = false
+                                                    screen = "share"
+                                                },
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text("Delete project|Удалить проект"),
+                                                    color = MaterialTheme.colorScheme.error,
+                                                )
+                                            },
+                                            onClick = {
+                                                projectMenuOpen = false
+                                                val delId = view
+                                                view = "today"
+                                                runEdit { store.deleteProject(delId) }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 state.rows("drafts").firstOrNull()?.let { task ->
@@ -741,118 +1068,9 @@ private fun Planner(
                             save = { save(it) },
                         )
                     else -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                current?.let { "${it.optString("icon")} ${it.optString("name")}" }
-                                    ?: if (view.startsWith("tag:")) "#${view.removePrefix("tag:")}" else label(view),
-                                Modifier.weight(1f),
-                                fontSize = 26.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(selected.size.toString(), color = MaterialTheme.colorScheme.primary)
-                        }
-                        Strip {
-                            val nextSort =
-                                when (sortMode) {
-                                    "manual" -> "date"
-                                    "date" -> "priority"
-                                    "priority" -> "title"
-                                    else -> "manual"
-                                }
-                            AssistChip(
-                                onClick = {
-                                    runEdit(false) {
-                                        store.patchPreferences(JSONObject().put("sortMode", nextSort))
-                                    }
-                                },
-                                label = { Text(text("Sort|Сортировка") + ": $sortMode") },
-                            )
-                            if (current != null) {
-                                if (!current.optBoolean("shared")) {
-                                    val showDone = current.optBoolean("showCompleted")
-                                    FilterChip(
-                                        selected = showDone,
-                                        onClick = {
-                                            runEdit(false) {
-                                                store.patchProject(
-                                                    view,
-                                                    JSONObject().put("showCompleted", !showDone),
-                                                )
-                                            }
-                                        },
-                                        label = { Text(text("Completed|Выполненные")) },
-                                    )
-                                }
-                                TextButton(
-                                    onClick = {
-                                        draft = current.copyJson()
-                                        screen = "edit_project"
-                                    }
-                                ) { Text(text("Edit|Изм.")) }
-                                TextButton(
-                                    onClick = {
-                                        draft = JSONObject().put("icon", "📂").put("color", "")
-                                        screen = "project"
-                                    }
-                                ) { Text(text("+ Sub|+ Подпроект")) }
-                                if (online) {
-                                    TextButton(onClick = { screen = "share" }) {
-                                        Text(text("Share|Поделиться"))
-                                    }
-                                }
-                                TextButton(
-                                    onClick = {
-                                        val delId = view
-                                        view = "today"
-                                        runEdit { store.deleteProject(delId) }
-                                    }
-                                ) { Text(text("Delete|Удалить")) }
-                            }
-                        }
-
-                        // Inline quick task add + search
-                        if (view !in setOf("completed", "trash")) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.weight(1f)) {
-                                    Field("Quick add task…|Быстро добавить задачу…", quickTitle) {
-                                        quickTitle = it
-                                    }
-                                }
-                                TextButton(
-                                    enabled = quickTitle.isNotBlank() && bound("inbox").isNotEmpty(),
-                                    onClick = {
-                                        val d =
-                                            when (view) {
-                                                "today" -> today.toString()
-                                                "tomorrow", "next" -> today.plusDays(1).toString()
-                                                else -> ""
-                                            }
-                                        val t =
-                                            JSONObject()
-                                                .put("id", uuid())
-                                                .put("title", quickTitle.trim())
-                                                .put("day", d)
-                                                .put("priority", 4)
-                                                .put(
-                                                    "project",
-                                                    current?.getString("id")
-                                                        ?: bound(if (d == "") "inbox" else "date"),
-                                                )
-                                        if (view.startsWith("tag:")) {
-                                            t.put("tags", view.removePrefix("tag:"))
-                                        }
-                                        quickTitle = ""
-                                        save(t, closeScreen = false)
-                                    },
-                                ) { Text("+", fontSize = 24.sp) }
-                            }
-                        }
-                        Field("Search all tasks|Поиск по задачам", query) { query = it }
-                        Spacer(Modifier.height(8.dp))
-
                         LazyColumn(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
-                            contentPadding = PaddingValues(bottom = 96.dp),
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp),
                         ) {
                             if (selected.isEmpty()) {
                                 item {
