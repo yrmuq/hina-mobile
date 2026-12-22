@@ -56,7 +56,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         planSync(this)
         handleShareIntent(intent)
@@ -64,9 +63,12 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 10)
         val prefs = getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
         UiLang.pref = prefs.getString("lang", "auto") ?: "auto"
+        val initialSecureEverywhere = prefs.getBoolean("secure_everywhere", false)
+        applyScreenPrivacy(initialSecureEverywhere)
         setContent {
             var themePref by remember { mutableStateOf(prefs.getString("theme", "auto") ?: "auto") }
             var langPref by remember { mutableStateOf(UiLang.pref) }
+            var secureEverywhere by remember { mutableStateOf(initialSecureEverywhere) }
             val dark =
                 when (themePref) {
                     "dark" -> true
@@ -102,8 +104,25 @@ class MainActivity : ComponentActivity() {
                         UiLang.pref = it
                         prefs.edit().putString("lang", it).apply()
                     },
+                    secureEverywhere = secureEverywhere,
+                    onSecureEverywhereChange = {
+                        secureEverywhere = it
+                        prefs.edit().putBoolean("secure_everywhere", it).apply()
+                    },
+                    onScreenPrivacyChange = { applyScreenPrivacy(it) },
                 )
             }
+        }
+    }
+
+    private fun applyScreenPrivacy(secure: Boolean) {
+        if (secure) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            setRecentsScreenshotEnabled(!secure)
         }
     }
 
@@ -279,6 +298,9 @@ private fun Planner(
     onThemeChange: (String) -> Unit,
     langPref: String,
     onLangChange: (String) -> Unit,
+    secureEverywhere: Boolean,
+    onSecureEverywhereChange: (Boolean) -> Unit,
+    onScreenPrivacyChange: (Boolean) -> Unit,
 ) {
     val ctx = LocalContext.current.applicationContext
     val actCtx = LocalContext.current
@@ -296,9 +318,12 @@ private fun Planner(
     var draft by remember { mutableStateOf(JSONObject()) }
     var status by remember { mutableStateOf("") }
     var infoBanner by remember { mutableStateOf("") }
+    var infoBannerSensitive by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var today by remember { mutableStateOf(LocalDate.now()) }
     val collapsed = remember { mutableStateMapOf<String, Boolean>() }
+    val screenProtected = secureEverywhere || screen == "settings" || (infoBanner.isNotEmpty() && infoBannerSensitive)
+    LaunchedEffect(screenProtected) { onScreenPrivacyChange(screenProtected) }
     val profile = state.optString("id")
     val online = profile.isNotEmpty() && profile != "local"
     val projects = state.rows("projects")
@@ -970,7 +995,10 @@ private fun Planner(
                     ) {
                         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(infoBanner, Modifier.weight(1f), fontSize = 13.sp)
-                            TextButton(onClick = { infoBanner = "" }) { Text("×") }
+                            TextButton(onClick = {
+                                infoBanner = ""
+                                infoBannerSensitive = false
+                            }) { Text("×") }
                         }
                     }
                 }
@@ -992,7 +1020,12 @@ private fun Planner(
                             onThemeChange = onThemeChange,
                             langPref = langPref,
                             onLangChange = onLangChange,
-                            onInfo = { infoBanner = it },
+                            secureEverywhere = secureEverywhere,
+                            onSecureEverywhereChange = onSecureEverywhereChange,
+                            onInfo = { msg, sensitive ->
+                                infoBanner = msg
+                                infoBannerSensitive = sensitive
+                            },
                             onError = { status = it },
                             onImportIcs = { picker.launch(arrayOf("*/*")) },
                             onLocal = { runEdit { store.local() } },
@@ -1005,6 +1038,7 @@ private fun Planner(
                                         infoBanner =
                                             text("Save recovery codes:|Сохрани резервные коды:") +
                                                 " " + codes.joinToString("  ")
+                                        infoBannerSensitive = true
                                     }
                                     res
                                 }
@@ -1012,6 +1046,7 @@ private fun Planner(
                             onDomainChanged = { updated ->
                                 state = updated
                                 infoBanner = text("Server domain verified & updated|Домен сервера проверен и обновлён")
+                                infoBannerSensitive = false
                             },
                             onPrefsUpdated = { updated -> state = updated },
                         )
@@ -1277,7 +1312,9 @@ private fun SettingsScreen(
     onThemeChange: (String) -> Unit,
     langPref: String,
     onLangChange: (String) -> Unit,
-    onInfo: (String) -> Unit,
+    secureEverywhere: Boolean,
+    onSecureEverywhereChange: (Boolean) -> Unit,
+    onInfo: (String, Boolean) -> Unit,
     onError: (String) -> Unit,
     onImportIcs: () -> Unit,
     onLocal: () -> Unit,
@@ -1330,6 +1367,19 @@ private fun SettingsScreen(
             listOf("auto" to "Auto|Авто", "en" to "English|English", "ru" to "Русский|Русский").forEach { (k, lbl) ->
                 FilterChip(langPref == k, { onLangChange(k) }, { Text(text(lbl)) })
             }
+        }
+        Text(text("Screen privacy|Приватность экрана"), fontWeight = FontWeight.Medium, fontSize = 14.sp)
+        Strip {
+            FilterChip(
+                selected = !secureEverywhere,
+                onClick = { onSecureEverywhereChange(false) },
+                label = { Text(text("Sensitive screens only|Только важные экраны")) },
+            )
+            FilterChip(
+                selected = secureEverywhere,
+                onClick = { onSecureEverywhereChange(true) },
+                label = { Text(text("Hide everywhere|Скрывать везде")) },
+            )
         }
 
         HorizontalDivider()
@@ -1432,7 +1482,7 @@ private fun SettingsScreen(
                         scope.launch {
                             try {
                                 val res = withContext(Dispatchers.IO) { store.createGrant("api", tokName) }
-                                onInfo("API token: " + res.getString("token"))
+                                onInfo("API token: " + res.getString("token"), true)
                                 grants = withContext(Dispatchers.IO) { store.listGrants().rows("grants") }
                             } catch (e: Exception) {
                                 onError(e.message ?: "Error")
@@ -1445,7 +1495,7 @@ private fun SettingsScreen(
                         scope.launch {
                             try {
                                 val res = withContext(Dispatchers.IO) { store.createGrant("mcp", tokName) }
-                                onInfo("MCP token: " + res.getString("token"))
+                                onInfo("MCP token: " + res.getString("token"), true)
                                 grants = withContext(Dispatchers.IO) { store.listGrants().rows("grants") }
                             } catch (e: Exception) {
                                 onError(e.message ?: "Error")
