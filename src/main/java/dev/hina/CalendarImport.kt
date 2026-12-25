@@ -26,7 +26,7 @@ data class Candidate(
     val reminders: List<Int> = emptyList(),
     val anchorDay: Int? = null,
     val recurrence: JSONObject? = null,
-    val subtasks: JSONArray? = null,
+    val parentUid: String? = null,
 )
 
 data class ImportList(
@@ -283,28 +283,67 @@ private fun parseRrule(
                 }
             }
         }
-        "monthly" -> {
-            val bmd = parts["BYMONTHDAY"]
-            val byday = parts["BYDAY"]
-            if (bmd != null) {
-                val vals = bmd.split(',').map { it.trim() }
-                if (vals.size != 1) return null
-                val d = vals[0].toIntOrNull() ?: return null
-                when {
-                    d == -1 -> rule.put("monthlyMode", "last_day")
-                    d in 1..31 -> {
-                        rule.put("monthlyMode", "day_of_month")
-                        anchorOverride = d
+        "monthly", "yearly" -> {
+            if (freq == "yearly") {
+                parts["BYMONTH"]?.let { rawBm ->
+                    val months = mutableListOf<Int>()
+                    for (tok in rawBm.split(',')) {
+                        val m = tok.trim().toIntOrNull() ?: return null
+                        if (m !in 1..12) return null
+                        if (m !in months) months.add(m)
                     }
-                    else -> return null
+                    if (months.isNotEmpty()) {
+                        months.sort()
+                        rule.put("byMonth", JSONArray(months))
+                    }
                 }
-            } else if (byday != null) {
-                val vals = byday.split(',').map { it.trim() }
-                if (vals.size != 1) return null
-                val (ord, wd) = parseOrdinalWeekday(vals[0]) ?: return null
-                val setpos = parts["BYSETPOS"]?.toIntOrNull()?.takeIf { it != 0 && it in -5..5 }
-                val nth = ord ?: setpos ?: return null
-                rule.put("monthlyMode", "nth_weekday").put("nth", nth).put("weekday", wd)
+            }
+            parts["BYMONTHDAY"]?.let { rawBmd ->
+                val days = mutableListOf<Int>()
+                for (tok in rawBmd.split(',')) {
+                    val d = tok.trim().toIntOrNull() ?: return null
+                    if (d != -1 && d !in 1..31) return null
+                    if (d !in days) days.add(d)
+                }
+                if (days.isEmpty()) return null
+                if (freq == "monthly" && days.size == 1 && "BYDAY" !in parts) {
+                    if (days[0] == -1) rule.put("monthlyMode", "last_day")
+                    else {
+                        rule.put("monthlyMode", "day_of_month")
+                        anchorOverride = days[0]
+                    }
+                } else {
+                    rule.put("monthlyDays", JSONArray(days))
+                }
+            }
+            parts["BYDAY"]?.let { rawByday ->
+                val setposList =
+                    parts["BYSETPOS"]
+                        ?.split(',')
+                        ?.mapNotNull { it.trim().toIntOrNull() }
+                        ?.filter { it != 0 && it in -5..5 }
+                        .orEmpty()
+                val wds = mutableListOf<Pair<Int, String>>()
+                for (tok in rawByday.split(',')) {
+                    val (ord, wd) = parseOrdinalWeekday(tok) ?: return null
+                    if (ord != null) {
+                        if (ord to wd !in wds) wds.add(ord to wd)
+                    } else if (setposList.isNotEmpty()) {
+                        for (sp in setposList) {
+                            if (sp to wd !in wds) wds.add(sp to wd)
+                        }
+                    } else {
+                        return null
+                    }
+                }
+                if (wds.isEmpty()) return null
+                if (freq == "monthly" && wds.size == 1 && "BYMONTHDAY" !in parts) {
+                    rule.put("monthlyMode", "nth_weekday").put("nth", wds[0].first).put("weekday", wds[0].second)
+                } else {
+                    val arr = JSONArray()
+                    wds.forEach { (n, wd) -> arr.put(JSONObject().put("nth", n).put("weekday", wd)) }
+                    rule.put("monthlyWeekdays", arr)
+                }
             }
         }
     }
@@ -359,10 +398,7 @@ private fun parseTriggerMinutes(raw: String): Int? {
     return total.takeIf { it in 0..5_256_000 }?.toInt()
 }
 
-private fun resolveSubtasks(
-    rawItems: List<Pair<Candidate, String?>>,
-    stats: ImportStats,
-): List<Candidate> {
+private fun resolveFullSubtasks(rawItems: List<Pair<Candidate, String?>>): List<Candidate> {
     val n = rawItems.size
     val uidToIdx = rawItems.withIndex().associate { (i, pair) -> pair.first.uid to i }
     val parentIdx = IntArray(n) { -1 }
@@ -371,7 +407,63 @@ private fun resolveSubtasks(
         val pi = uidToIdx[pu] ?: continue
         if (pi != i) parentIdx[i] = pi
     }
-    // Break any cycles so items never vanish.
+    for (i in 0 until n) {
+        var cur = parentIdx[i]
+        var steps = 0
+        while (cur >= 0) {
+            if (cur == i || steps > n) {
+                parentIdx[i] = -1
+                break
+            }
+            cur = parentIdx[cur]
+            steps++
+        }
+    }
+    val depth = IntArray(n)
+    for (i in 0 until n) {
+        var cur = i
+        var d = 0
+        while (parentIdx[cur] >= 0) {
+            cur = parentIdx[cur]
+            d++
+        }
+        depth[i] = d
+    }
+    val order = (0 until n).sortedWith(compareBy({ depth[it] }, { it }))
+    return order.map { i ->
+        val cand = rawItems[i].first
+        val pi = parentIdx[i]
+        if (pi >= 0) cand.copy(parentUid = rawItems[pi].first.uid) else cand.copy(parentUid = null)
+    }
+}
+
+internal fun resolveSubtasksAcrossLists(
+    rawGroups: List<Triple<String, String, Triple<List<Pair<Candidate, String?>>, Int, List<String>>>>,
+): Preview {
+    data class Entry(val listIdx: Int, val cand: Candidate, val rawParent: String?)
+    val flat = mutableListOf<Entry>()
+    val seenUids = mutableSetOf<String>()
+    val meta = mutableListOf<Triple<String, String, Int>>()
+    val warnings = mutableListOf<String>()
+    var totalSkipped = 0
+    for ((idx, grp) in rawGroups.withIndex()) {
+        val (name, color, payload) = grp
+        val (items, skipped, listWarns) = payload
+        meta.add(Triple(name, color, skipped))
+        totalSkipped += skipped
+        listWarns.forEach { warnings.add("$name: $it") }
+        for ((c, pu) in items) {
+            if (seenUids.add(c.uid)) flat.add(Entry(idx, c, pu))
+        }
+    }
+    val n = flat.size
+    val uidToIdx = flat.withIndex().associate { (i, e) -> e.cand.uid to i }
+    val parentIdx = IntArray(n) { -1 }
+    for (i in 0 until n) {
+        val pu = flat[i].rawParent ?: continue
+        val pi = uidToIdx[pu] ?: continue
+        if (pi != i) parentIdx[i] = pi
+    }
     for (i in 0 until n) {
         var cur = parentIdx[i]
         var steps = 0
@@ -397,36 +489,40 @@ private fun resolveSubtasks(
         depth[i] = d
     }
     val order = (0 until n).sortedWith(compareBy({ depth[it] }, { it }))
-    val subArrays = arrayOfNulls<JSONArray>(n)
-    val attached = BooleanArray(n)
+    val perList = Array(meta.size) { mutableListOf<Candidate>() }
+    val allTasks = mutableListOf<Candidate>()
     for (i in order) {
+        val entry = flat[i]
         val pi = parentIdx[i]
-        if (pi < 0) continue
-        val root = rootOf[i]
-        val child = rawItems[i].first
-        val arr = subArrays[root] ?: JSONArray().also { subArrays[root] = it }
-        if (arr.length() >= MAX_SUBTASKS) continue
-        if (child.description.isNotEmpty() || child.day.isNotEmpty() || child.url.isNotEmpty()) {
-            stats.flattenedSubtaskNotes++
+        val resolved =
+            if (pi >= 0) entry.cand.copy(parentUid = flat[pi].cand.uid)
+            else entry.cand.copy(parentUid = null)
+        // Keep the whole subtree in the root ancestor's list.
+        val targetListIdx = flat[rootOf[i]].listIdx
+        perList[targetListIdx].add(resolved)
+        allTasks.add(resolved)
+    }
+    val lists =
+        meta.mapIndexedNotNull { idx, (name, color, skipped) ->
+            val tasks = perList[idx]
+            if (tasks.isEmpty()) null
+            else
+                ImportList(
+                    name = name,
+                    color = color,
+                    tasks = tasks,
+                    skipped = skipped,
+                    subtasks = tasks.count { !it.parentUid.isNullOrEmpty() },
+                    done = tasks.count { it.done },
+                )
         }
-        val sub =
-            JSONObject()
-                .put("id", stableTaskUuid(child.uid))
-                .put("title", child.title)
-                .put("done", child.done)
-        if (pi != root) sub.put("parent", stableTaskUuid(rawItems[pi].first.uid))
-        arr.put(sub)
-        attached[i] = true
-    }
-    return rawItems.mapIndexedNotNull { i, (cand, _) ->
-        if (attached[i]) null else cand.copy(subtasks = subArrays[i])
-    }
+    return Preview(allTasks, totalSkipped, warnings, lists, "caldav")
 }
 
-private fun stableTaskUuid(uid: String): String =
-    UUID.nameUUIDFromBytes("hina-sub:$uid".toByteArray()).toString()
-
-fun parseCalendar(source: String, targetZone: ZoneId = ZoneId.systemDefault()): Preview {
+internal fun parseCalendarRaw(
+    source: String,
+    targetZone: ZoneId = ZoneId.systemDefault(),
+): Triple<List<Pair<Candidate, String?>>, Int, List<String>> {
     require(source.toByteArray().size <= MAX_CAL_BYTES)
     val unfolded =
         source.replace("\r\n", "\n").replace("\r", "\n").replace("\n ", "").replace("\n\t", "")
@@ -587,8 +683,12 @@ fun parseCalendar(source: String, targetZone: ZoneId = ZoneId.systemDefault()): 
         }
     }
 
-    val tasks = resolveSubtasks(rawItems, stats)
-    return Preview(tasks, stats.skipped, stats.warnings(), emptyList(), "ics")
+    return Triple(rawItems, stats.skipped, stats.warnings())
+}
+
+fun parseCalendar(source: String, targetZone: ZoneId = ZoneId.systemDefault()): Preview {
+    val (rawItems, skipped, warnings) = parseCalendarRaw(source, targetZone)
+    return Preview(resolveFullSubtasks(rawItems), skipped, warnings, emptyList(), "ics")
 }
 
 fun importedId(profile: String, uid: String) =

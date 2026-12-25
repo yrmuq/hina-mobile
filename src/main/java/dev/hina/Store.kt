@@ -83,6 +83,68 @@ fun apiCall(
     }
 }
 
+internal fun hasDeletedAncestor(state: JSONObject, task: JSONObject): Boolean {
+    val byId = state.rows("tasks").associateBy { it.optString("id") }
+    var cur = task.optString("parent")
+    repeat(64) {
+        if (cur.isEmpty()) return false
+        val p = byId[cur] ?: return false
+        if (p.optBoolean("deleted")) return true
+        cur = p.optString("parent")
+    }
+    return false
+}
+
+internal fun childTasks(state: JSONObject, parentId: String): List<JSONObject> {
+    if (parentId.isEmpty()) return emptyList()
+    return state.rows("tasks")
+        .filter { it.optString("parent") == parentId && !it.optBoolean("deleted") }
+        .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("day") }, { it.optString("title") }))
+}
+
+internal fun migrateInlineSubtasks(state: JSONObject) {
+    val existing = state.rows("tasks")
+    val knownIds = existing.map { it.optString("id") }.toMutableSet()
+    val updated = JSONArray()
+    val extracted = mutableListOf<JSONObject>()
+    for (task in existing) {
+        val copy = task.copyJson()
+        val rootId = copy.optString("id")
+        val proj = copy.optString("project")
+        val subs = copy.optJSONArray("subtasks")
+        if (subs != null) {
+            copy.remove("subtasks")
+            val localIds = mutableSetOf(rootId)
+            for (i in 0 until subs.length()) {
+                val item = subs.optJSONObject(i) ?: continue
+                val cid = item.optString("id").ifBlank { uuid() }
+                if (!knownIds.add(cid)) continue
+                localIds.add(cid)
+                val title = item.optString("title").trim()
+                if (title.isEmpty()) continue
+                val rawPar = item.optString("parent")
+                val par = if (rawPar.isNotEmpty() && rawPar in localIds) rawPar else rootId
+                val child =
+                    JSONObject()
+                        .put("id", cid)
+                        .put("project", proj)
+                        .put("parent", par)
+                        .put("title", title)
+                        .put("done", item.optBoolean("done"))
+                        .put("sortOrder", item.optString("sortOrder", "n").ifBlank { "n" })
+                        .put("rev", 1)
+                for (k in listOf("day", "time", "priority", "description", "url", "fileUrl", "tags", "color")) {
+                    if (item.has(k) && !item.isNull(k)) child.put(k, item.get(k))
+                }
+                extracted.add(child)
+            }
+        }
+        updated.put(copy)
+    }
+    extracted.forEach { updated.put(it) }
+    state.put("tasks", updated)
+}
+
 fun post(host: String, path: String, data: JSONObject, token: String = ""): JSONObject =
     apiCall(host, "POST", path, data, token)
 
@@ -153,10 +215,13 @@ class Store(private val ctx: Context) {
 
     private fun current(): JSONObject {
         val id = active()
-        return read(id)
-            ?: JSONObject(
-                """{"id":"local","projects":[{"name":"inbox","id":"inbox"},{"name":"date","id":"date"}],"tasks":[],"pending":[],"create":[],"preferences":{"inboxProject":"inbox","dateProject":"date","defaultReminderTime":"09:00","sortMode":"manual"}}"""
-            )
+        val s =
+            read(id)
+                ?: JSONObject(
+                    """{"id":"local","projects":[{"name":"inbox","id":"inbox"},{"name":"date","id":"date"}],"tasks":[],"pending":[],"create":[],"preferences":{"inboxProject":"inbox","dateProject":"date","defaultReminderTime":"09:00","sortMode":"manual"}}"""
+                )
+        migrateInlineSubtasks(s)
+        return s
     }
 
     suspend fun load() = serial.withLock { current() }
@@ -343,22 +408,76 @@ class Store(private val ctx: Context) {
             val s = current()
             check(profile == s.getString("id"))
             val list = if (project) "projects" else "tasks"
-            var rows = s.rows(list)
-            val before = rows.firstOrNull { it["id"] == body["id"] }
+            val item = body.copyJson()
+            var rows = s.rows(list).map { it.copyJson() }
+            val before = rows.firstOrNull { it["id"] == item["id"] }
+            val cascadeEdits = mutableListOf<Pair<JSONObject, JSONObject>>()
+
+            if (!project) {
+                val parId = item.optString("parent")
+                if (parId.isEmpty()) {
+                    item.remove("parent")
+                } else {
+                    val parentRow = rows.firstOrNull { it.optString("id") == parId }
+                    if (parentRow != null) {
+                        if (before?.optBoolean("deleted") == true && !item.optBoolean("deleted") && parentRow.optBoolean("deleted")) {
+                            item.remove("parent")
+                        } else {
+                            // Keep subtasks inside their parent's project.
+                            item.put("project", parentRow.optString("project"))
+                        }
+                    }
+                }
+                val movedProj = before != null && before.optString("project") != item.optString("project")
+                val trashedNow = item.optBoolean("deleted") && before?.optBoolean("deleted") != true
+                val restoredNow = before?.optBoolean("deleted") == true && !item.optBoolean("deleted")
+                if (movedProj || trashedNow || restoredNow) {
+                    val rootId = item.optString("id")
+                    val stack = ArrayDeque<String>()
+                    val seen = mutableSetOf(rootId)
+                    val descIds = mutableSetOf<String>()
+                    stack.addLast(rootId)
+                    while (stack.isNotEmpty()) {
+                        val cur = stack.removeLast()
+                        rows.forEach { r ->
+                            if (r.optString("parent") == cur) {
+                                val cid = r.optString("id")
+                                if (seen.add(cid)) {
+                                    descIds.add(cid)
+                                    stack.addLast(cid)
+                                }
+                            }
+                        }
+                    }
+                    rows =
+                        rows.map { r ->
+                            if (r.optString("id") in descIds) {
+                                val prev = r.copyJson()
+                                if (movedProj) r.put("project", item.optString("project"))
+                                if (trashedNow) r.put("deleted", true)
+                                if (restoredNow) r.put("deleted", false)
+                                if (prev.toString() != r.toString()) cascadeEdits.add(prev to r.copyJson())
+                            }
+                            r
+                        }
+                }
+            }
+
             if (
                 profile == "local" &&
                     !project &&
-                    body.optBoolean("daily") &&
-                    body.optBoolean("done") &&
+                    item.optBoolean("daily") &&
+                    item.optBoolean("done") &&
                     before?.optBoolean("done") != true
             ) {
-                val nextDate = nextAfterCompletion(body, java.time.LocalDate.now())
+                val nextDate = nextAfterCompletion(item, java.time.LocalDate.now())
                 if (nextDate != null) {
-                    val due = java.time.LocalDate.parse(body.getString("day"))
-                    val anchor = body.optInt("anchorDay", due.dayOfMonth)
+                    val due = java.time.LocalDate.parse(item.getString("day"))
+                    val anchor = item.optInt("anchorDay", due.dayOfMonth)
+                    val succId = uuid()
                     val occurrence =
-                        body.copyJson()
-                            .put("id", uuid())
+                        item.copyJson()
+                            .put("id", succId)
                             .put("day", nextDate.toString())
                             .put("done", false)
                             .put("anchorDay", anchor)
@@ -366,23 +485,60 @@ class Store(private val ctx: Context) {
                     val prevCount = occurrence.optInt("completedCount", 0) + 1
                     occurrence.put("completedCount", prevCount)
                     occurrence.optJSONObject("recurrence")?.put("completedCount", prevCount)
-                    occurrence.rows("subtasks").forEach { it.put("done", false) }
-                    rows = rows + occurrence
+                    // Clone non-deleted descendant child tasks onto the successor occurrence.
+                    val origRoot = item.optString("id")
+                    val idMap = mutableMapOf(origRoot to succId)
+                    val q = ArrayDeque<String>()
+                    q.addLast(origRoot)
+                    val cloned = mutableListOf<JSONObject>()
+                    while (q.isNotEmpty() && cloned.size < 100) {
+                        val curPar = q.removeFirst()
+                        val newPar = idMap[curPar] ?: continue
+                        rows
+                            .filter { it.optString("parent") == curPar && !it.optBoolean("deleted") }
+                            .forEach { child ->
+                                val oldCid = child.optString("id")
+                                if (oldCid !in idMap) {
+                                    val newCid = uuid()
+                                    idMap[oldCid] = newCid
+                                    val copy =
+                                        child.copyJson()
+                                            .put("id", newCid)
+                                            .put("parent", newPar)
+                                            .put("project", item.optString("project"))
+                                            .put("done", false)
+                                    copy.remove("comments")
+                                    copy.remove("icsUid")
+                                    cloned.add(copy)
+                                    q.addLast(oldCid)
+                                }
+                            }
+                    }
+                    rows = rows + occurrence + cloned
                     schedule(ctx, profile, occurrence)
                 }
             }
             if (profile != "local") {
-                if (project) s.getJSONArray("create").put(body)
-                else
-                    s.getJSONArray("pending")
-                        .put(
+                if (project) s.getJSONArray("create").put(item)
+                else {
+                    val pend = s.getJSONArray("pending")
+                    pend.put(
+                        JSONObject()
+                            .put("body", item)
+                            .put("base", before)
+                            .put("mutation", uuid())
+                    )
+                    cascadeEdits.forEach { (cb, ce) ->
+                        pend.put(
                             JSONObject()
-                                .put("body", body)
-                                .put("base", before)
+                                .put("body", ce)
+                                .put("base", cb)
                                 .put("mutation", uuid())
                         )
+                    }
+                }
             }
-            s.put(list, JSONArray(listOf(body) + rows.filter { it["id"] != body["id"] }))
+            s.put(list, JSONArray(listOf(item) + rows.filter { it["id"] != item["id"] }))
             save(profile, s)
             HinaWidgetProvider.refreshAll(ctx)
             s
@@ -446,7 +602,9 @@ class Store(private val ctx: Context) {
                         .put("project", targetProject)
                 if (item.reminders.isNotEmpty()) body.put("reminders", JSONArray(item.reminders))
                 if (item.anchorDay != null) body.put("anchorDay", item.anchorDay)
-                if (item.subtasks != null && item.subtasks.length() > 0) body.put("subtasks", item.subtasks)
+                if (!item.parentUid.isNullOrEmpty()) {
+                    body.put("parent", importedId(profile, item.parentUid))
+                }
                 if (item.recurrence != null) {
                     body.put("recurrence", item.recurrence)
                     body.put("repeat", item.recurrence.optString("freq"))
@@ -762,6 +920,7 @@ class Store(private val ctx: Context) {
                     .put("tasks", JSONArray(tasks.values))
                     .put("projects", JSONArray(local + reply.rows("projects")))
                 s.put("cursor", reply.getLong("cursor"))
+                migrateInlineSubtasks(s)
                 val last = s.optLong("last", -1)
                 val events = reply.rows("events")
                 s.put("last", maxOf(last, events.maxOfOrNull { it.getLong("id") } ?: 0L))

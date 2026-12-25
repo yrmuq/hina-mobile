@@ -389,8 +389,10 @@ private fun Planner(
         val item = b.copyJson()
         val p = item.optString("project")
         val dated = item.optString("day").isNotBlank()
-        if (p == bound("inbox") && dated) item.put("project", bound("date"))
-        if (p == bound("date") && !dated) item.put("project", bound("inbox"))
+        if (item.optString("parent").isEmpty()) {
+            if (p == bound("inbox") && dated) item.put("project", bound("date"))
+            if (p == bound("date") && !dated) item.put("project", bound("inbox"))
+        }
         runEdit(closeScreen) { store.edit(profile, item).also { schedule(ctx, profile, item) } }
     }
 
@@ -536,7 +538,7 @@ private fun Planner(
     preview?.let { p ->
         val dups = remember(p, state) { store.countImportDuplicates(state, p) }
         val newTasks = (p.tasks.size - dups).coerceAtLeast(0)
-        val totalSubs = p.tasks.sumOf { it.subtasks?.length() ?: 0 }
+        val totalSubs = p.tasks.count { !it.parentUid.isNullOrEmpty() }
         AlertDialog(
             onDismissRequest = { preview = null },
             title = { Text("${if (p.source == "caldav") "CalDAV" else "ICS"} · $newTasks") },
@@ -596,7 +598,7 @@ private fun Planner(
     fun matchesView(t: JSONObject, target: String): Boolean {
         val day = t.optString("day")
         val done = t.optBoolean("done")
-        if (t.optBoolean("deleted")) return target == "trash"
+        if (t.optBoolean("deleted") || hasDeletedAncestor(state, t)) return target == "trash"
         if (target.startsWith("tag:")) {
             if (done) return false
             val want = target.removePrefix("tag:")
@@ -640,6 +642,37 @@ private fun Planner(
                     else -> list.sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("day") }))
                 }
             }
+
+    val isFlatView =
+        query.isNotBlank() ||
+            view in setOf("today", "tomorrow", "next", "recurring", "completed", "trash") ||
+            view.startsWith("tag:")
+    val orderedSelected: List<Pair<JSONObject, Int>> =
+        if (isFlatView) {
+            selected.map { it to 0 }
+        } else {
+            val visIds = selected.map { it.optString("id") }.toSet()
+            val byParent = mutableMapOf<String, MutableList<JSONObject>>()
+            val roots = mutableListOf<JSONObject>()
+            selected.forEach { t ->
+                val par = t.optString("parent")
+                if (par.isNotEmpty() && par in visIds) {
+                    byParent.getOrPut(par) { mutableListOf() }.add(t)
+                } else roots.add(t)
+            }
+            val out = mutableListOf<Pair<JSONObject, Int>>()
+            val stack = ArrayDeque<Pair<JSONObject, Int>>()
+            val seen = mutableSetOf<String>()
+            roots.asReversed().forEach { stack.addLast(it to 0) }
+            while (stack.isNotEmpty()) {
+                val (cur, depth) = stack.removeLast()
+                val cid = cur.optString("id")
+                if (!seen.add(cid)) continue
+                out.add(cur to depth.coerceAtMost(5))
+                byParent[cid]?.asReversed()?.forEach { stack.addLast(it to (depth + 1)) }
+            }
+            out
+        }
 
     val tagCounts =
         remember(tasks) {
@@ -1212,6 +1245,29 @@ private fun Planner(
                                     status = "HINA-MOB07 " + text("Cannot open link|Не удалось открыть ссылку")
                                 }
                             },
+                            onOpenTask = { target ->
+                                draft = target
+                                screen = "edit"
+                            },
+                            onToggleChild = { child, done ->
+                                save(child.copyJson().put("done", done), closeScreen = false)
+                            },
+                            onDeleteChild = { child ->
+                                save(child.copyJson().put("deleted", true), closeScreen = false)
+                            },
+                            onCreateChild = { parentTask, title ->
+                                save(
+                                    JSONObject()
+                                        .put("id", uuid())
+                                        .put("project", parentTask.optString("project"))
+                                        .put("parent", parentTask.optString("id"))
+                                        .put("title", title)
+                                        .put("done", false)
+                                        .put("priority", 4)
+                                        .put("sortOrder", "n"),
+                                    closeScreen = false,
+                                )
+                            },
                             save = { save(it) },
                         )
                     else -> {
@@ -1228,7 +1284,7 @@ private fun Planner(
                                     )
                                 }
                             }
-                            items(selected, key = { it.getString("id") }) { t ->
+                            items(orderedSelected, key = { it.first.getString("id") }) { (t, depth) ->
                                 val day = t.optString("day")
                                 val late = day.isNotEmpty() && day < today.toString() && !t.optBoolean("done")
                                 if (
@@ -1259,10 +1315,12 @@ private fun Planner(
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     modifier =
-                                        Modifier.fillMaxWidth().clickable {
-                                            draft = t
-                                            screen = "edit"
-                                        },
+                                        Modifier.fillMaxWidth()
+                                            .padding(start = (depth * 20).dp)
+                                            .clickable {
+                                                draft = t
+                                                screen = "edit"
+                                            },
                                 ) {
                                     Row(
                                         Modifier.padding(6.dp),
@@ -1324,15 +1382,26 @@ private fun Planner(
                                                     " ×" + missedCount(t, today)
                                                 else ""
                                             val tagsStr = taskTags(t).joinToString(" ") { "#$it" }
+                                            val kids = childTasks(state, t.optString("id"))
+                                            val kidsBadge =
+                                                if (kids.isNotEmpty()) "${kids.count { it.optBoolean("done") }}/${kids.size}"
+                                                else null
+                                            val parentLabel =
+                                                if (isFlatView && t.optString("parent").isNotEmpty())
+                                                    tasks.find { it.optString("id") == t.optString("parent") }
+                                                        ?.optString("title")
+                                                        ?.let { "↳ $it" }
+                                                else null
                                             val extras =
                                                 listOfNotNull(
                                                     if (t.optString("url").isNotBlank()) "🔗" else null,
                                                     if (t.optString("fileUrl").isNotBlank()) "📁" else null,
                                                     t.rows("images").takeIf { it.isNotEmpty() }?.let { "🖼${it.size}" },
                                                     t.rows("comments").takeIf { it.isNotEmpty() }?.let { "💬${it.size}" },
+                                                    kidsBadge,
                                                 ).joinToString(" ")
                                             val sub =
-                                                listOf(day + missedBadge, t.optString("time"), projName, tagsStr, extras)
+                                                listOf(day + missedBadge, t.optString("time"), projName, parentLabel.orEmpty(), tagsStr, extras)
                                                     .filter { it.isNotBlank() }
                                                     .joinToString(" · ")
                                             if (sub.isNotEmpty()) {
@@ -1663,9 +1732,13 @@ private fun EditTask(
     t: JSONObject,
     projects: List<JSONObject>,
     onOpenUri: (String) -> Unit,
+    onOpenTask: (JSONObject) -> Unit,
+    onToggleChild: (JSONObject, Boolean) -> Unit,
+    onDeleteChild: (JSONObject) -> Unit,
+    onCreateChild: (JSONObject, String) -> Unit,
     save: (JSONObject) -> Unit,
 ) {
-    var b by remember { mutableStateOf(t.copyJson()) }
+    var b by remember(t.optString("id")) { mutableStateOf(t.copyJson()) }
     var mdPreview by remember { mutableStateOf(false) }
     var newComment by remember { mutableStateOf("") }
     fun set(k: String, v: Any) {
@@ -1806,29 +1879,44 @@ private fun EditTask(
             }
         }
 
-        // Subtasks
+        // Parent link when editing a subtask
+        val parentTaskId = b.optString("parent")
+        if (parentTaskId.isNotEmpty()) {
+            state.rows("tasks").firstOrNull { it.optString("id") == parentTaskId }?.let { par ->
+                TextButton(onClick = { onOpenTask(par) }) {
+                    Text("← ${par.optString("title")}")
+                }
+            }
+        }
+
+        // Full-fledged child tasks
         var child by remember { mutableStateOf("") }
-        val children = b.rows("subtasks")
-        children.forEachIndexed { i, item ->
+        val children = childTasks(state, b.optString("id"))
+        Text(text("Subtasks|Подзадачи"), fontWeight = FontWeight.Medium)
+        children.forEach { item ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(
                     item.optBoolean("done"),
-                    { done ->
-                        set("subtasks", JSONArray(children.mapIndexed { j, st -> if (i == j) st.copyJson().put("done", done) else st }))
-                    },
+                    { done -> onToggleChild(item, done) },
                 )
-                Text(item.getString("title"), Modifier.weight(1f))
-                TextButton({ set("subtasks", JSONArray(children.filterIndexed { j, _ -> j != i })) }) { Text("×") }
+                Text(
+                    buildString {
+                        append(item.optString("title"))
+                        if (item.optString("day").isNotEmpty()) append(" · ${item.optString("day")}")
+                    },
+                    Modifier.weight(1f).clickable { onOpenTask(item) },
+                )
+                TextButton({ onDeleteChild(item) }) { Text("×") }
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { Field("Subtask|Подзадача", child) { child = it.take(256) } }
+            Box(Modifier.weight(1f)) { Field("Subtask|Подзадача", child) { child = it.take(2000) } }
             TextButton(
                 {
-                    set("subtasks", JSONArray(children + JSONObject().put("id", uuid()).put("title", child.trim()).put("done", false)))
+                    onCreateChild(b, child.trim())
                     child = ""
                 },
-                enabled = child.isNotBlank() && children.size < 100,
+                enabled = child.isNotBlank() && b.optString("id").isNotEmpty(),
             ) { Text("+") }
         }
 

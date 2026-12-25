@@ -552,9 +552,8 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
     }
 
     val deduped = collections.distinctBy { it.first.toString().trimEnd('/') }
-    val lists = mutableListOf<ImportList>()
-    val allTasks = mutableListOf<Candidate>()
-    var totalSkipped = 0
+    val rawGroups =
+        mutableListOf<Triple<String, String, Triple<List<Pair<Candidate, String?>>, Int, List<String>>>>()
     val warnings = mutableListOf<String>()
 
     for ((colUrl, col) in deduped) {
@@ -588,21 +587,9 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
         }
         val text = combined.toString()
         if ("BEGIN:VTODO" !in text) continue
-        val parsed = parseCalendar(text)
-        totalSkipped += parsed.skipped
-        parsed.warnings.forEach { warnings.add("$listName: $it") }
-        allTasks.addAll(parsed.tasks)
-        lists.add(
-            ImportList(
-                name = listName,
-                color = col.color,
-                tasks = parsed.tasks,
-                skipped = parsed.skipped,
-                subtasks = parsed.tasks.sumOf { it.subtasks?.length() ?: 0 },
-                done = parsed.tasks.count { it.done },
-            )
-        )
+        rawGroups.add(Triple(listName, col.color, parseCalendarRaw(text)))
     }
 
-    return Preview(allTasks, totalSkipped, warnings, lists, "caldav")
+    val merged = resolveSubtasksAcrossLists(rawGroups)
+    return merged.copy(warnings = warnings + merged.warnings)
 }

@@ -4,6 +4,7 @@
 - Keep DirectSync and UnifiedPush usable without Google services; dynamically initialize Firebase from server push config only when FCM mode is selected.
 - Key online profiles by `serverId|accountId` and verify cryptographic server identity (`POST /api/v1/identity/verify`) before changing the server domain.
 - Keep CalDAV import strictly one-time and read-only; never persist CalDAV server URLs, usernames, or passwords.
+- Model subtasks as full-fledged tasks linked via `parent` in the same project; dating a subtask never splits it out of its parent's project, and moves/trash/restore cascade to descendants.
 
 ## Background Access
 

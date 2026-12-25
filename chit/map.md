@@ -4,5 +4,5 @@
 - `DirectSync.kt` runs optional authenticated foreground long polling with a user-visible Stop action.
 - `HinaWidgetProvider.kt` and `NotificationActionReceiver.kt` provide the Today home-screen widget and one-tap completion from notifications.
 - `Images.kt` integrates the Android picker, full-resolution camera capture, and private image endpoints.
-- `Repeats.kt` and `CalendarImport.kt` implement full recurrence arithmetic and VTODO/RRULE/VALARM/`RELATED-TO` import with UTC/TZID conversion and warnings verified against `docs/examples.json`.
-- `CalDavImport.kt` performs one-time read-only CalDAV discovery and bulk VTODO import over raw TLS/HTTP sockets (no sync or stored credentials) with safe XML parsing and project-name reuse.
+- `Repeats.kt` and `CalendarImport.kt` implement full recurrence arithmetic (including multi-day/multi-ordinal monthly and yearly rules) and full-fledged VTODO/RRULE/VALARM/`RELATED-TO` child task import with UTC/TZID conversion and warnings verified against `docs/examples.json`.
+- `CalDavImport.kt` performs one-time read-only CalDAV discovery and bulk VTODO import over raw TLS/HTTP sockets (no sync or stored credentials) with safe XML parsing, cross-list `RELATED-TO` subtask linking, and project-name reuse.

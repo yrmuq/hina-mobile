@@ -5,6 +5,8 @@ import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import org.json.JSONObject
 
+data class OrdinalWeekday(val nth: Int, val weekday: String)
+
 data class RecurrenceRule(
     val mode: String = "scheduled",
     val freq: String = "daily",
@@ -13,6 +15,9 @@ data class RecurrenceRule(
     val monthlyMode: String? = null,
     val nth: Int? = null,
     val weekday: String? = null,
+    val monthlyDays: List<Int> = emptyList(),
+    val monthlyWeekdays: List<OrdinalWeekday> = emptyList(),
+    val byMonth: List<Int> = emptyList(),
     val endDate: String? = null,
     val maxCount: Int? = null,
     val completedCount: Int = 0,
@@ -34,11 +39,35 @@ fun extractRule(task: JSONObject): RecurrenceRule? {
     val rec = task.optJSONObject("recurrence")
     if (rec != null) {
         val wds = mutableListOf<String>()
-        val arr = rec.optJSONArray("byWeekday")
-        if (arr != null) {
+        rec.optJSONArray("byWeekday")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val s = arr.optString(i)
                 if (s.isNotEmpty()) wds.add(s)
+            }
+        }
+        val mDays = mutableListOf<Int>()
+        rec.optJSONArray("monthlyDays")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val d = arr.optInt(i, 0)
+                if (d == -1 || d in 1..31) mDays.add(d)
+            }
+        }
+        val mWds = mutableListOf<OrdinalWeekday>()
+        rec.optJSONArray("monthlyWeekdays")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val n = obj.optInt("nth", 0)
+                val wd = obj.optString("weekday")
+                if (n != 0 && n in -5..5 && parseWeekday(wd) != null) {
+                    mWds.add(OrdinalWeekday(n, wd))
+                }
+            }
+        }
+        val bMonth = mutableListOf<Int>()
+        rec.optJSONArray("byMonth")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val m = arr.optInt(i, 0)
+                if (m in 1..12) bMonth.add(m)
             }
         }
         return RecurrenceRule(
@@ -49,6 +78,9 @@ fun extractRule(task: JSONObject): RecurrenceRule? {
             monthlyMode = rec.optString("monthlyMode").ifBlank { null },
             nth = if (rec.has("nth") && !rec.isNull("nth")) rec.optInt("nth") else null,
             weekday = rec.optString("weekday").ifBlank { null },
+            monthlyDays = mDays,
+            monthlyWeekdays = mWds,
+            byMonth = bMonth,
             endDate = rec.optString("endDate").ifBlank { null },
             maxCount = if (rec.has("maxCount") && !rec.isNull("maxCount")) rec.optInt("maxCount") else null,
             completedCount = rec.optInt("completedCount", task.optInt("completedCount", 0)),
@@ -75,15 +107,46 @@ fun extractRule(task: JSONObject): RecurrenceRule? {
 private fun nthWeekdayOfMonth(year: Int, month: Int, dow: DayOfWeek, nth: Int): LocalDate? {
     val first = LocalDate.of(year, month, 1)
     val total = first.lengthOfMonth()
-    return if (nth > 0) {
-        val delta = (dow.value - first.dayOfWeek.value + 7) % 7
-        val day = 1 + delta + (nth - 1) * 7
-        if (day <= total) LocalDate.of(year, month, day) else null
-    } else {
-        val last = LocalDate.of(year, month, total)
-        val back = (last.dayOfWeek.value - dow.value + 7) % 7
-        LocalDate.of(year, month, total - back)
+    return when {
+        nth > 0 -> {
+            val delta = (dow.value - first.dayOfWeek.value + 7) % 7
+            val day = 1 + delta + (nth - 1) * 7
+            if (day <= total) LocalDate.of(year, month, day) else null
+        }
+        nth < 0 -> {
+            val last = LocalDate.of(year, month, total)
+            val back = (last.dayOfWeek.value - dow.value + 7) % 7
+            val shift = back + (-nth - 1) * 7
+            if (shift < total) LocalDate.of(year, month, total - shift) else null
+        }
+        else -> null
     }
+}
+
+private fun datesInMonth(year: Int, month: Int, anchor: Int, rule: RecurrenceRule): List<LocalDate> {
+    val total = LocalDate.of(year, month, 1).lengthOfMonth()
+    val out = mutableListOf<LocalDate>()
+    if (rule.monthlyDays.isNotEmpty() || rule.monthlyWeekdays.isNotEmpty()) {
+        for (d in rule.monthlyDays) {
+            if (d == -1) out.add(LocalDate.of(year, month, total))
+            else if (d in 1..total) out.add(LocalDate.of(year, month, d))
+        }
+        for (ow in rule.monthlyWeekdays) {
+            val wd = parseWeekday(ow.weekday) ?: continue
+            nthWeekdayOfMonth(year, month, wd, ow.nth)?.let { out.add(it) }
+        }
+    } else {
+        when (rule.monthlyMode) {
+            "last_day" -> out.add(LocalDate.of(year, month, total))
+            "nth_weekday" -> {
+                val wd = rule.weekday?.let(::parseWeekday)
+                val n = rule.nth
+                if (wd != null && n != null) nthWeekdayOfMonth(year, month, wd, n)?.let { out.add(it) }
+            }
+            else -> out.add(LocalDate.of(year, month, anchor.coerceIn(1, total)))
+        }
+    }
+    return out.distinct().sorted()
 }
 
 private fun stepScheduled(current: LocalDate, anchor: Int, rule: RecurrenceRule): LocalDate? {
@@ -104,20 +167,48 @@ private fun stepScheduled(current: LocalDate, anchor: Int, rule: RecurrenceRule)
             monday.plusWeeks(interval).plusDays((wanted.first() - 1).toLong())
         }
         "monthly" -> {
-            val target = current.withDayOfMonth(1).plusMonths(interval)
-            when (rule.monthlyMode) {
-                "last_day" -> target.withDayOfMonth(target.lengthOfMonth())
-                "nth_weekday" -> {
-                    val wd = rule.weekday?.let(::parseWeekday) ?: return null
-                    val n = rule.nth ?: return null
-                    nthWeekdayOfMonth(target.year, target.monthValue, wd, n)
-                }
-                else -> target.withDayOfMonth(anchor.coerceIn(1, target.lengthOfMonth()))
+            if (rule.monthlyDays.isNotEmpty() || rule.monthlyWeekdays.isNotEmpty()) {
+                datesInMonth(current.year, current.monthValue, anchor, rule)
+                    .firstOrNull { it.isAfter(current) }
+                    ?.let { return it }
             }
+            var target = current.withDayOfMonth(1)
+            for (step in 1..24) {
+                target = target.plusMonths(interval)
+                datesInMonth(target.year, target.monthValue, anchor, rule)
+                    .firstOrNull()
+                    ?.let { return it }
+            }
+            null
         }
         "yearly" -> {
-            val target = current.withDayOfMonth(1).plusYears(interval)
-            target.withDayOfMonth(anchor.coerceIn(1, target.lengthOfMonth()))
+            if (
+                rule.byMonth.isEmpty() &&
+                rule.monthlyDays.isEmpty() &&
+                rule.monthlyWeekdays.isEmpty() &&
+                rule.monthlyMode == null
+            ) {
+                val target = current.withDayOfMonth(1).plusYears(interval)
+                return target.withDayOfMonth(anchor.coerceIn(1, target.lengthOfMonth()))
+            }
+            val months =
+                (if (rule.byMonth.isEmpty()) listOf(current.monthValue) else rule.byMonth)
+                    .distinct()
+                    .sorted()
+            for (m in months) {
+                if (m < current.monthValue) continue
+                datesInMonth(current.year, m, anchor, rule)
+                    .firstOrNull { it.isAfter(current) }
+                    ?.let { return it }
+            }
+            var year = current.year
+            for (step in 1..8) {
+                year += interval.toInt()
+                for (m in months) {
+                    datesInMonth(year, m, anchor, rule).firstOrNull()?.let { return it }
+                }
+            }
+            null
         }
         else -> null
     }

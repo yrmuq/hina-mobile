@@ -38,17 +38,39 @@ class ImportTest {
     }
 
     @Test
-    fun linksSubtasksMonthlyLastDayAndWarns() {
+    fun keepsFullChildTasksMonthlyLastDayAndWarns() {
         val ics =
-            "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:child1\r\nSUMMARY:Sub A\r\nSTATUS:COMPLETED\r\nRELATED-TO:root1\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:root1\r\nSUMMARY:Parent\r\nDTSTART;VALUE=DATE:20261201\r\nDUE;VALUE=DATE:20261231\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=-1\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:cancel1\r\nSUMMARY:Drop\r\nSTATUS:CANCELLED\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:bad\r\nSUMMARY:Hourly\r\nDUE:20261225T100000\r\nRRULE:FREQ=HOURLY\r\nEND:VTODO\r\nEND:VCALENDAR"
+            "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:child1\r\nSUMMARY:Sub A\r\nDESCRIPTION:Full note\r\nDUE;VALUE=DATE:20261220\r\nPRIORITY:1\r\nSTATUS:COMPLETED\r\nRELATED-TO:root1\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:root1\r\nSUMMARY:Parent\r\nDTSTART;VALUE=DATE:20261201\r\nDUE;VALUE=DATE:20261231\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=-1\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:cancel1\r\nSUMMARY:Drop\r\nSTATUS:CANCELLED\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:bad\r\nSUMMARY:Hourly\r\nDUE:20261225T100000\r\nRRULE:FREQ=HOURLY\r\nEND:VTODO\r\nEND:VCALENDAR"
         val p = parseCalendar(ics, ZoneOffset.ofHours(3))
-        assertEquals(1, p.tasks.size)
+        assertEquals(2, p.tasks.size)
         assertEquals("last_day", p.tasks[0].recurrence?.getString("monthlyMode"))
-        assertEquals("Sub A", p.tasks[0].subtasks?.getJSONObject(0)?.getString("title"))
-        assertEquals(true, p.tasks[0].subtasks?.getJSONObject(0)?.getBoolean("done"))
+        assertEquals("root1", p.tasks[1].parentUid)
+        assertEquals("Full note", p.tasks[1].description)
+        assertEquals("2026-12-20", p.tasks[1].day)
+        assertEquals(1, p.tasks[1].priority)
+        assertEquals(true, p.tasks[1].done)
         assertEquals(2, p.skipped)
         assertTrue(p.warnings.any { "DTSTART" in it })
         assertTrue(p.warnings.any { "cancelled" in it })
+    }
+
+    @Test
+    fun parsesMultiMonthlyAndYearlyOrdinalRulesAndCrossListSubtasks() {
+        val ics =
+            "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:m1\r\nSUMMARY:Twice\r\nDUE;VALUE=DATE:20261201\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=1,15\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:m2\r\nSUMMARY:TwoFri\r\nDUE;VALUE=DATE:20261204\r\nRRULE:FREQ=MONTHLY;BYDAY=1FR,3FR\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:y1\r\nSUMMARY:LastMonMay\r\nDUE;VALUE=DATE:20260525\r\nRRULE:FREQ=YEARLY;BYMONTH=5;BYDAY=-1MO\r\nEND:VTODO\r\nEND:VCALENDAR"
+        val p = parseCalendar(ics, ZoneOffset.ofHours(3))
+        assertEquals(2, p.tasks[0].recurrence!!.getJSONArray("monthlyDays").length())
+        assertEquals(2, p.tasks[1].recurrence!!.getJSONArray("monthlyWeekdays").length())
+        assertEquals(5, p.tasks[2].recurrence!!.getJSONArray("byMonth").getInt(0))
+
+        val g1 = Triple("Work", "#112233", Triple(listOf(Candidate("p1", "Release", "") to null), 0, emptyList()))
+        val g2 = Triple("Home", "#445566", Triple(listOf(Candidate("c1", "Checklist", "", done = true) to "p1"), 0, emptyList()))
+        val merged = resolveSubtasksAcrossLists(listOf(g1, g2))
+        assertEquals(1, merged.lists.size)
+        assertEquals("Work", merged.lists[0].name)
+        assertEquals(2, merged.tasks.size)
+        assertEquals("p1", merged.tasks[1].parentUid)
+        assertEquals(1, merged.lists[0].subtasks)
     }
 
     @Test
