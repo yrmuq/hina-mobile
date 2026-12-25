@@ -27,6 +27,8 @@ data class Candidate(
     val anchorDay: Int? = null,
     val recurrence: JSONObject? = null,
     val parentUid: String? = null,
+    val zone: String = "",
+    val completedAt: String = "",
 )
 
 data class ImportList(
@@ -635,6 +637,27 @@ internal fun parseCalendarRaw(
                         else -> 4
                     }
                 val sortedAlarms = alarms.sorted()
+                val rawZone = (dueProp ?: startProp)?.tzidParam?.trim().orEmpty()
+                val validZone =
+                    if (
+                        rawZone.isNotEmpty() &&
+                            rawZone.length <= 64 &&
+                            rawZone.all { it.isLetterOrDigit() || it in charArrayOf('/', '_', '+', '-') }
+                    ) rawZone else ""
+                val completedAtStr =
+                    if (status == "COMPLETED") {
+                        val compRaw = p["COMPLETED"]?.value?.trim().orEmpty()
+                        if (compRaw.length >= 8) {
+                            runCatching {
+                                val cd = LocalDate.parse(compRaw.take(8), DateTimeFormatter.BASIC_ISO_DATE)
+                                val td = if ('T' in compRaw) compRaw.substringAfter('T').trimEnd('Z', 'z') else ""
+                                val h = if (td.length >= 2) td.substring(0, 2).toInt() else 0
+                                val m = if (td.length >= 4) td.substring(2, 4).toInt() else 0
+                                val sec = if (td.length >= 6) td.substring(4, 6).toInt() else 0
+                                LocalDateTime.of(cd, LocalTime.of(h, m, sec)).toInstant(ZoneOffset.UTC).toString()
+                            }.getOrDefault("")
+                        } else ""
+                    } else ""
                 rawItems.add(
                     Candidate(
                         uid = key,
@@ -651,6 +674,8 @@ internal fun parseCalendarRaw(
                         reminders = sortedAlarms,
                         anchorDay = if (recPair != null) recPair.second ?: chosen?.first?.dayOfMonth else null,
                         recurrence = recPair?.first,
+                        zone = validZone,
+                        completedAt = completedAtStr,
                     ) to parentUid
                 )
                 require(rawItems.size <= MAX_TASKS_PER_LIST)
@@ -670,6 +695,20 @@ internal fun parseCalendarRaw(
                     if (rel == "PARENT" && parentUid == null) {
                         val pu = unescapeIcal(valueRaw.trim())
                         if (pu.isNotEmpty()) parentUid = pu
+                    }
+                } else if (key == "CATEGORIES") {
+                    val incoming = unescapeIcal(valueRaw)
+                    val prev = p["CATEGORIES"]?.value
+                    if (prev != null) {
+                        val seenCat = mutableSetOf<String>()
+                        val merged =
+                            (prev.split(',') + incoming.split(','))
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() && seenCat.add(it.lowercase()) }
+                                .joinToString(",")
+                        p["CATEGORIES"] = PropVal(value = merged)
+                    } else {
+                        p["CATEGORIES"] = PropVal(value = incoming)
                     }
                 } else {
                     p[key] =

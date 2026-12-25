@@ -111,4 +111,16 @@ class ImportTest {
         assertTrue(runCatching { rejectUnsafeXml("<!DOCTYPE x>") }.isFailure)
         assertTrue(runCatching { validateDavUrl("https://u:p@example.org/") }.isFailure)
     }
+
+    @Test
+    fun mergesMultipleCategoriesPreservesZoneAndCompletedAt() {
+        val ics =
+            "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:z1\r\nSUMMARY:Done item\r\nCATEGORIES:alpha,beta\r\nCATEGORIES:beta,gamma\r\nDUE;TZID=Europe/Moscow:20261225T120000\r\nSTATUS:COMPLETED\r\nCOMPLETED:20261225T093000Z\r\nEND:VTODO\r\nEND:VCALENDAR"
+        val p = parseCalendar(ics, ZoneOffset.ofHours(3))
+        assertEquals(1, p.tasks.size)
+        val t = p.tasks[0]
+        assertEquals("alpha,beta,gamma", t.tags)
+        assertEquals("Europe/Moscow", t.zone)
+        assertEquals("2026-12-25T09:30:00Z", t.completedAt)
+    }
 }

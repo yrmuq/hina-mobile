@@ -329,15 +329,29 @@ class Store(private val ctx: Context) {
             apiCall(s.getString("host"), "GET", "grants", null, s.getString("token"))
         }
 
-    suspend fun createGrant(kind: String, name: String, neverExpires: Boolean = false): JSONObject =
+    suspend fun createGrant(
+        kind: String,
+        name: String,
+        neverExpires: Boolean = false,
+        allProjects: Boolean = true,
+        projectIds: List<String> = emptyList(),
+        permissions: List<String> = emptyList(),
+    ): JSONObject =
         network.withLock {
             val s = authorized()
             val payload =
                 JSONObject()
                     .put("kind", kind)
                     .put("name", name.ifBlank { kind })
-                    .put("allProjects", true)
-                    .put("write", true)
+                    .put("allProjects", allProjects)
+            if (!allProjects && projectIds.isNotEmpty()) {
+                payload.put("projectIds", JSONArray(projectIds))
+            }
+            if (permissions.isNotEmpty()) {
+                payload.put("permissions", JSONArray(permissions))
+            } else {
+                payload.put("write", true)
+            }
             if (neverExpires) payload.put("neverExpires", true)
             else payload.put("expiresInDays", 90)
             post(s.getString("host"), "grants", payload, s.getString("token"))
@@ -347,6 +361,179 @@ class Store(private val ctx: Context) {
         network.withLock {
             val s = authorized()
             apiCall(s.getString("host"), "DELETE", "grants/$id", null, s.getString("token"))
+        }
+
+    suspend fun listWebhooks(): JSONObject =
+        network.withLock {
+            val s = authorized()
+            apiCall(s.getString("host"), "GET", "webhooks", null, s.getString("token"))
+        }
+
+    suspend fun createWebhook(name: String, url: String): JSONObject =
+        network.withLock {
+            val s = authorized()
+            val events =
+                JSONArray(
+                    listOf(
+                        "task.created",
+                        "task.updated",
+                        "task.completed",
+                        "task.deleted",
+                        "task.restored",
+                        "comment.added",
+                    )
+                )
+            val body =
+                JSONObject()
+                    .put("name", name.trim())
+                    .put("url", url.trim())
+                    .put("allProjects", true)
+                    .put("events", events)
+            post(s.getString("host"), "webhooks", body, s.getString("token"))
+        }
+
+    suspend fun deleteWebhook(id: String) =
+        network.withLock {
+            val s = authorized()
+            apiCall(s.getString("host"), "DELETE", "webhooks/$id", null, s.getString("token"))
+        }
+
+    suspend fun updateMemberSettings(projectId: String, body: JSONObject) =
+        network.withLock {
+            val s = authorized()
+            apiCall(
+                s.getString("host"),
+                "PATCH",
+                "projects/$projectId/member",
+                body,
+                s.getString("token"),
+            )
+        }
+
+    suspend fun undoTask(taskId: String): JSONObject =
+        network.withLock {
+            val s = authorized()
+            apiCall(s.getString("host"), "POST", "tasks/$taskId/undo", JSONObject(), s.getString("token"))
+        }
+
+    suspend fun purgeTrash(): JSONObject {
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") != "local") {
+                apiCall(s.getString("host"), "POST", "trash/purge", JSONObject(), s.getString("token"))
+            }
+        }
+        return serial.withLock {
+            val cur = current()
+            val toDrop =
+                cur.rows("tasks")
+                    .filter { it.optBoolean("deleted") || hasDeletedAncestor(cur, it) }
+                    .map { it.optString("id") }
+                    .toSet()
+            val liveTasks = cur.rows("tasks").filterNot { it.optString("id") in toDrop }
+            val liveProjs = cur.rows("projects").filterNot { it.optBoolean("deleted") }
+            cur.put("tasks", JSONArray(liveTasks))
+            cur.put("projects", JSONArray(liveProjs))
+            save(cur.getString("id"), cur)
+            HinaWidgetProvider.refreshAll(ctx)
+            cur
+        }
+    }
+
+    suspend fun restoreProject(projectId: String): JSONObject =
+        serial.withLock {
+            val cur = current()
+            val projs =
+                cur.rows("projects").map { p ->
+                    if (p.optString("id") == projectId) p.copyJson().put("deleted", false) else p
+                }
+            cur.put("projects", JSONArray(projs))
+            save(cur.getString("id"), cur)
+            cur
+        }
+
+    suspend fun localTaskCount(): Int =
+        serial.withLock {
+            val loc = read("local") ?: return@withLock 0
+            loc.rows("tasks").count { !it.optBoolean("deleted") && !hasDeletedAncestor(loc, it) }
+        }
+
+    suspend fun migrateLocalToAccount(): Pair<Int, Int> =
+        serial.withLock {
+            val acct = current()
+            val acctId = acct.getString("id")
+            if (acctId == "local") return@withLock 0 to 0
+            val loc = read("local") ?: return@withLock 0 to 0
+            val locProjs = loc.rows("projects")
+            val acctProjs = acct.rows("projects")
+            fun findBound(s: JSONObject, name: String): String {
+                val prefKey = if (name == "inbox") "inboxProject" else "dateProject"
+                val bp = s.optJSONObject("preferences")?.optString(prefKey).orEmpty()
+                if (bp.isNotEmpty() && s.rows("projects").any { it.optString("id") == bp }) return bp
+                return s.rows("projects").firstOrNull { it.optString("name") == name }?.optString("id").orEmpty()
+            }
+            val locInbox = findBound(loc, "inbox")
+            val locDate = findBound(loc, "date")
+            val acctInbox = findBound(acct, "inbox")
+            val acctDate = findBound(acct, "date")
+            val projMap = mutableMapOf<String, String>()
+            projMap[locInbox] = acctInbox
+            projMap[locDate] = acctDate
+            val customProjs =
+                locProjs.filter {
+                    !it.optBoolean("deleted") &&
+                        it.optString("name") !in setOf("inbox", "date") &&
+                        it.optString("id") !in setOf(locInbox, locDate)
+                }
+            customProjs.forEach { projMap[it.optString("id")] = uuid() }
+            val newProjsArr = acct.getJSONArray("projects")
+            val createArr = acct.getJSONArray("create")
+            var ap = 0
+            for (p in customProjs) {
+                val copy = p.copyJson()
+                val newId = projMap[copy.optString("id")] ?: continue
+                copy.put("id", newId)
+                val oldPar = copy.optString("parent")
+                if (oldPar.isNotEmpty() && oldPar in projMap) copy.put("parent", projMap[oldPar])
+                else copy.remove("parent")
+                newProjsArr.put(copy)
+                createArr.put(copy)
+                ap++
+            }
+            val liveTasks = loc.rows("tasks").filter { !it.optBoolean("deleted") && !hasDeletedAncestor(loc, it) }
+            val taskMap = liveTasks.associate { it.optString("id") to uuid() }
+            val byId = liveTasks.associateBy { it.optString("id") }
+            fun depthOf(t: JSONObject): Int {
+                var d = 0
+                var cur = t.optString("parent")
+                repeat(64) {
+                    if (cur.isEmpty()) return d
+                    d++
+                    cur = byId[cur]?.optString("parent").orEmpty()
+                }
+                return d
+            }
+            val ordered = liveTasks.sortedBy { depthOf(it) }
+            val tasksArr = acct.getJSONArray("tasks")
+            val pendingArr = acct.getJSONArray("pending")
+            var at = 0
+            for (t in ordered) {
+                val copy = t.copyJson()
+                copy.put("id", taskMap[copy.optString("id")] ?: uuid())
+                copy.put("project", projMap[copy.optString("project")] ?: acctInbox)
+                val oldPar = copy.optString("parent")
+                if (oldPar.isNotEmpty() && oldPar in taskMap) copy.put("parent", taskMap[oldPar])
+                else copy.remove("parent")
+                copy.remove("rev")
+                copy.remove("successor")
+                copy.remove("comments")
+                tasksArr.put(copy)
+                pendingArr.put(JSONObject().put("mutation", uuid()).put("body", copy))
+                at++
+            }
+            if (acctProjs.isEmpty() && ap == 0 && at == 0) return@withLock 0 to 0
+            save(acctId, acct)
+            ap to at
         }
 
     suspend fun patchProject(projectId: String, patch: JSONObject): JSONObject =
@@ -378,9 +565,12 @@ class Store(private val ctx: Context) {
             }
             serial.withLock {
                 val cur = current()
-                val projs = cur.rows("projects").filterNot {
-                    it.optString("id") == projectId || it.optString("parent") == projectId
-                }
+                val projs =
+                    cur.rows("projects").map { p ->
+                        if (p.optString("id") == projectId || p.optString("parent") == projectId) {
+                            p.copyJson().put("deleted", true)
+                        } else p
+                    }
                 cur.put("projects", JSONArray(projs))
                 save(cur.getString("id"), cur)
                 cur
@@ -601,6 +791,8 @@ class Store(private val ctx: Context) {
                         .put("offset", item.offset)
                         .put("project", targetProject)
                 if (item.reminders.isNotEmpty()) body.put("reminders", JSONArray(item.reminders))
+                if (item.zone.isNotEmpty()) body.put("zone", item.zone)
+                if (item.completedAt.isNotEmpty()) body.put("completedAt", item.completedAt)
                 if (item.anchorDay != null) body.put("anchorDay", item.anchorDay)
                 if (!item.parentUid.isNullOrEmpty()) {
                     body.put("parent", importedId(profile, item.parentUid))
@@ -925,13 +1117,18 @@ class Store(private val ctx: Context) {
                 val events = reply.rows("events")
                 s.put("last", maxOf(last, events.maxOfOrNull { it.getLong("id") } ?: 0L))
                 save(profile, s)
+                ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("last_sync_at", java.time.Instant.now().toString())
+                    .apply()
                 HinaWidgetProvider.refreshAll(ctx)
+                val defaultTime =
+                    s.optJSONObject("preferences")?.optString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
+                        ?: "09:00"
                 tasks.forEach { (id, t) ->
-                    if (
-                        t.optString("offset").isNotEmpty() &&
-                            previous[id]?.toString() != t.toString()
-                    )
-                        schedule(ctx, profile, t)
+                    if (previous[id]?.toString() != t.toString()) {
+                        schedule(ctx, profile, t, defaultTime)
+                    }
                 }
                 if (last >= 0)
                     events
@@ -1020,32 +1217,57 @@ fun planSync(ctx: Context) {
         )
 }
 
-fun schedule(ctx: Context, profile: String, task: JSONObject) {
+suspend fun rescheduleAll(ctx: Context) {
+    val s = Store(ctx).load()
+    val profile = s.optString("id")
+    if (profile.isEmpty()) return
+    val defaultTime =
+        s.optJSONObject("preferences")?.optString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
+            ?: "09:00"
+    s.rows("tasks").forEach { t -> schedule(ctx, profile, t, defaultTime) }
+}
+
+fun schedule(ctx: Context, profile: String, task: JSONObject, defaultTime: String = "09:00") {
     val work = WorkManager.getInstance(ctx)
-    val key = profile + task.getString("id")
-    work.cancelUniqueWork(key)
+    val taskId = task.getString("id")
+    val legacyKey = profile + taskId
+    val tag = "rem|$profile|$taskId"
+    work.cancelUniqueWork(legacyKey)
+    work.cancelAllWorkByTag(tag)
     if (task.optBoolean("done") || task.optBoolean("deleted")) return
-    val offset = task.optString("offset").toLongOrNull()?.takeIf { it in 0..5256000 } ?: return
-    val time = task.optString("time").ifBlank { "09:00" }
+    val offsets = mutableListOf<Long>()
+    val remArr = task.optJSONArray("reminders")
+    if (remArr != null && remArr.length() > 0) {
+        for (i in 0 until remArr.length()) {
+            val v = remArr.optLong(i, -1L)
+            if (v in 0L..5256000L && v !in offsets) offsets.add(v)
+        }
+    } else {
+        task.optString("offset").toLongOrNull()?.takeIf { it in 0L..5256000L }?.let { offsets.add(it) }
+    }
+    if (offsets.isEmpty()) return
+    val time = task.optString("time").ifBlank { defaultTime.ifBlank { "09:00" } }
     val date =
         runCatching { java.time.LocalDateTime.parse(task.optString("day") + "T" + time) }
             .getOrNull() ?: return
-    val whenDue =
-        date
-            .minusMinutes(offset)
-            .atZone(java.time.ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-    if (whenDue < System.currentTimeMillis()) return
-    val request =
-        OneTimeWorkRequestBuilder<Reminder>()
-            .setInitialDelay(
-                (whenDue - System.currentTimeMillis()).coerceAtLeast(0),
-                TimeUnit.MILLISECONDS,
-            )
-            .setInputData(workDataOf("profile" to profile, "task" to task.getString("id")))
-            .build()
-    work.enqueueUniqueWork(key, ExistingWorkPolicy.REPLACE, request)
+    val nowMs = System.currentTimeMillis()
+    for (offset in offsets.take(20)) {
+        val whenDue =
+            date
+                .minusMinutes(offset)
+                .atZone(java.time.ZoneId.systemDefault())
+                .toInstant()
+                .toEpochMilli()
+        if (whenDue < nowMs) continue
+        val key = "$profile|$taskId|$offset"
+        val request =
+            OneTimeWorkRequestBuilder<Reminder>()
+                .addTag(tag)
+                .setInitialDelay((whenDue - nowMs).coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+                .setInputData(workDataOf("profile" to profile, "task" to taskId))
+                .build()
+        work.enqueueUniqueWork(key, ExistingWorkPolicy.REPLACE, request)
+    }
 }
 
 class Reminder(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
