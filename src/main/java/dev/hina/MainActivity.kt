@@ -192,6 +192,9 @@ private val allWebhookEvents =
         "task.deleted",
         "task.restored",
         "comment.added",
+        "project.created",
+        "project.updated",
+        "project.shared",
     )
 private val monthShortEn = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 private val monthShortRu = listOf("Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек")
@@ -1008,7 +1011,7 @@ private fun Planner(
                         }
                     }
                     if (!isCollapsed) {
-                        children.forEach { ch ->
+                        children.forEachIndexed { cIdx, ch ->
                             val cid = ch.getString("id")
                             val ccnt = tasks.count { matchesView(it, cid) }
                             val chSel = screen == "list" && view == cid
@@ -1034,7 +1037,58 @@ private fun Planner(
                                     fontWeight = if (chSel) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
+                                if (cIdx > 0) {
+                                    Text(
+                                        "↑",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.outline,
+                                        modifier =
+                                            Modifier.padding(horizontal = 4.dp).clickable {
+                                                val mutable = children.toMutableList()
+                                                val moved = mutable.removeAt(cIdx)
+                                                mutable.add(cIdx - 1, moved)
+                                                val curState = state
+                                                runEdit(false) {
+                                                    var out = curState
+                                                    mutable.forEachIndexed { idx, row ->
+                                                        out =
+                                                            store.patchProject(
+                                                                row.getString("id"),
+                                                                JSONObject().put("sortOrder", String.format(Locale.ROOT, "%06d", idx)),
+                                                            )
+                                                    }
+                                                    out
+                                                }
+                                            },
+                                    )
+                                }
+                                if (cIdx < children.lastIndex) {
+                                    Text(
+                                        "↓",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.outline,
+                                        modifier =
+                                            Modifier.padding(horizontal = 4.dp).clickable {
+                                                val mutable = children.toMutableList()
+                                                val moved = mutable.removeAt(cIdx)
+                                                mutable.add(cIdx + 1, moved)
+                                                val curState = state
+                                                runEdit(false) {
+                                                    var out = curState
+                                                    mutable.forEachIndexed { idx, row ->
+                                                        out =
+                                                            store.patchProject(
+                                                                row.getString("id"),
+                                                                JSONObject().put("sortOrder", String.format(Locale.ROOT, "%06d", idx)),
+                                                            )
+                                                    }
+                                                    out
+                                                }
+                                            },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1527,6 +1581,7 @@ private fun Planner(
                             if (targetActorId != null) curMembers.find { it.optString("id") == targetActorId }
                             else curMembers.find { it.optString("login") == me }
                         var mColor by remember(view, targetActorId) { mutableStateOf(activeEntry?.optString("color").orEmpty()) }
+                        var mRole by remember(view, targetActorId) { mutableStateOf(activeEntry?.optString("role").orEmpty().ifBlank { "editor" }) }
                         var nCreate by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyCreate", true) ?: true) }
                         var nEdit by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyEdit", true) ?: true) }
                         var nDelete by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyDelete", true) ?: true) }
@@ -1608,6 +1663,21 @@ private fun Planner(
                                     },
                                     fontWeight = FontWeight.Bold,
                                 )
+                                if (isOwner && targetActorId != null) {
+                                    Strip {
+                                        Text(text("Role|Роль"), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+                                        FilterChip(
+                                            selected = mRole != "viewer",
+                                            onClick = { mRole = "editor" },
+                                            label = { Text(text("Editor|Редактор")) },
+                                        )
+                                        FilterChip(
+                                            selected = mRole == "viewer",
+                                            onClick = { mRole = "viewer" },
+                                            label = { Text(text("Viewer|Наблюдатель")) },
+                                        )
+                                    }
+                                }
                                 Strip {
                                     FilterChip(nCreate, { nCreate = !nCreate }, { Text(text("Create|Создание")) })
                                     FilterChip(nEdit, { nEdit = !nEdit }, { Text(text("Edit|Правка")) })
@@ -1644,7 +1714,10 @@ private fun Planner(
                                                 .put("notifyComplete", nComplete)
                                                 .put("notifyComment", nComment)
                                                 .put("notifyInvite", nInvite)
-                                        targetActorId?.let { body.put("actor", it) }
+                                        targetActorId?.let {
+                                            body.put("actor", it)
+                                            if (isOwner) body.put("role", mRole)
+                                        }
                                         scope.launch {
                                             runCatching {
                                                 withContext(Dispatchers.IO) { store.updateMemberSettings(view, body) }
@@ -1777,15 +1850,25 @@ private fun Planner(
                                 }
                                 val done = t.optBoolean("done")
                                 val byName = t.optString("byName")
+                                val memberColor =
+                                    if (done && byName.isNotEmpty()) {
+                                        projects
+                                            .find { it.optString("id") == t.optString("project") }
+                                            ?.rows("members")
+                                            ?.firstOrNull { m -> m.optString("login") == byName }
+                                            ?.optString("color")
+                                            ?.let { parseColorHex(it) }
+                                    } else null
                                 val strikeColor =
-                                    if (done && byName.isNotEmpty())
-                                        listOf(
-                                            Color(0xff9372df),
-                                            Color(0xffcd6d40),
-                                            Color(0xff368b7a),
-                                            Color(0xff527dbb),
-                                        )[byName.hashCode().and(3)]
-                                    else MaterialTheme.colorScheme.onSurface
+                                    if (done && byName.isNotEmpty()) {
+                                        memberColor
+                                            ?: listOf(
+                                                Color(0xff9372df),
+                                                Color(0xffcd6d40),
+                                                Color(0xff368b7a),
+                                                Color(0xff527dbb),
+                                            )[byName.hashCode().and(3)]
+                                    } else MaterialTheme.colorScheme.onSurface
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     modifier =
@@ -1878,8 +1961,14 @@ private fun Planner(
                                                     t.rows("comments").takeIf { it.isNotEmpty() }?.let { "💬${it.size}" },
                                                     kidsBadge,
                                                 ).joinToString(" ")
+                                            val compAtBadge =
+                                                if (done && t.optString("completedAt").isNotBlank()) {
+                                                    "✓ " + t.optString("completedAt").take(16).replace('T', ' ')
+                                                } else ""
+                                            val compCntBadge =
+                                                t.optInt("completedCount", 0).takeIf { it > 0 }?.let { "↻$it" }.orEmpty()
                                             val sub =
-                                                listOf(day + missedBadge, t.optString("time"), projName, parentLabel.orEmpty(), tagsStr, extras)
+                                                listOf(day + missedBadge, t.optString("time"), compAtBadge, compCntBadge, projName, parentLabel.orEmpty(), tagsStr, extras)
                                                     .filter { it.isNotBlank() }
                                                     .joinToString(" · ")
                                             if (sub.isNotEmpty()) {
@@ -2272,6 +2361,18 @@ private fun SettingsScreen(
                         }
                     }
                 ) { Text(text("Change domain|Сменить домен")) }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            try {
+                                val sid = withContext(Dispatchers.IO) { store.verifyCurrentServerIdentity() }
+                                onInfo(text("Server identity verified|Подлинность сервера подтверждена") + ": $sid", false)
+                            } catch (e: Exception) {
+                                onError(e.message ?: "HINA-MOB02")
+                            }
+                        }
+                    }
+                ) { Text(text("Verify server|Проверить сервер")) }
             }
         }
 

@@ -295,6 +295,31 @@ class Store(private val ctx: Context) {
             }
         }
 
+    /** Verify cryptographic identity of the currently configured server. */
+    suspend fun verifyCurrentServerIdentity(): String =
+        network.withLock {
+            val s = authorized()
+            val host = s.getString("host").trim().trimEnd('/')
+            val serverId = s.optString("serverId")
+            val family = s.optString("family")
+            val proofKey = s.optString("serverProofKey")
+            require(serverId.isNotBlank() && family.isNotBlank() && proofKey.isNotBlank()) {
+                "HINA-MOB02 Re-sign in to verify server identity"
+            }
+            val nonce = randomHex(16)
+            val resp =
+                post(
+                    host,
+                    "identity/verify",
+                    JSONObject().put("family", family).put("nonce", nonce),
+                )
+            val expected = hmacSha256Hex(proofKey, "$serverId:$family:$nonce")
+            require(resp.optString("serverId") == serverId && resp.optString("proof") == expected) {
+                "HINA-MOB02 Server identity mismatch"
+            }
+            serverId
+        }
+
     suspend fun fetchPushConfig(): JSONObject =
         network.withLock {
             val s = authorized()
@@ -1215,19 +1240,42 @@ class Store(private val ctx: Context) {
                         schedule(ctx, profile, t, defaultTime)
                     }
                 }
-                if (last >= 0)
+                if (last >= 0) {
+                    val myLogin = s.optString("login")
+                    val projectsById = s.rows("projects").associateBy { it.optString("id") }
                     events
                         .filter { it.getLong("id") > last }
                         .forEach {
                             val task = tasks[it.optString("task")] ?: return@forEach
+                            val action = it.optString("action")
+                            val prefKey =
+                                when (action) {
+                                    "create" -> "notifyCreate"
+                                    "edit" -> "notifyEdit"
+                                    "trash", "restore" -> "notifyDelete"
+                                    "complete" -> "notifyComplete"
+                                    "comment" -> "notifyComment"
+                                    "invite" -> "notifyInvite"
+                                    else -> null
+                                }
+                            if (prefKey != null && myLogin.isNotEmpty()) {
+                                val proj = projectsById[it.optString("project")]
+                                val muted =
+                                    proj
+                                        ?.rows("members")
+                                        ?.firstOrNull { m -> m.optString("login") == myLogin }
+                                        ?.optBoolean(prefKey, true) == false
+                                if (muted) return@forEach
+                            }
                             notify(
                                 ctx,
                                 it.getInt("id"),
-                                it.getString("actor") + " · " + it.getString("action"),
+                                it.getString("actor") + " · " + action,
                                 task.optString("title"),
                                 task.optString("id"),
                             )
                         }
+                }
                 s
             }
         }
@@ -1336,11 +1384,19 @@ fun schedule(ctx: Context, profile: String, task: JSONObject, defaultTime: Strin
         runCatching { java.time.LocalDateTime.parse(task.optString("day") + "T" + time) }
             .getOrNull() ?: return
     val nowMs = System.currentTimeMillis()
+    val zoneRaw = task.optString("zone").trim()
+    val zoneId =
+        if (zoneRaw.isNotEmpty()) {
+            runCatching { java.time.ZoneId.of(zoneRaw) }
+                .getOrElse { java.time.ZoneId.systemDefault() }
+        } else {
+            java.time.ZoneId.systemDefault()
+        }
     for (offset in offsets.take(20)) {
         val whenDue =
             date
                 .minusMinutes(offset)
-                .atZone(java.time.ZoneId.systemDefault())
+                .atZone(zoneId)
                 .toInstant()
                 .toEpochMilli()
         if (whenDue < nowMs) continue
