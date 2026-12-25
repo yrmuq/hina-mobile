@@ -99,26 +99,30 @@ fun apiCall(
 
 internal fun deletedAncestorIds(tasks: List<JSONObject>): Set<String> {
     val byId = tasks.associateBy { it.optString("id") }
-    val cache = HashMap<String, Boolean>(tasks.size)
+    val cache = HashMap<Pair<String, String>, Boolean>(tasks.size)
     val out = HashSet<String>()
     for (task in tasks) {
         val tid = task.optString("id")
-        val chain = ArrayList<String>()
+        val chain = ArrayList<Pair<String, String>>()
         var cur = task.optNonNullString("parent")
+        var childProj = task.optString("project")
         var isDel = false
         for (i in 0 until 64) {
             if (cur.isEmpty()) break
-            val cached = cache[cur]
+            val key = cur to childProj
+            val cached = cache[key]
             if (cached != null) {
                 isDel = cached
                 break
             }
             val p = byId[cur] ?: break
+            if (p.optString("project") != childProj) break
             if (p.optBoolean("deleted")) {
                 isDel = true
                 break
             }
-            chain.add(cur)
+            chain.add(key)
+            childProj = p.optString("project")
             cur = p.optNonNullString("parent")
         }
         for (c in chain) cache[c] = isDel
@@ -130,10 +134,13 @@ internal fun deletedAncestorIds(tasks: List<JSONObject>): Set<String> {
 internal fun hasDeletedAncestor(state: JSONObject, task: JSONObject): Boolean {
     val byId = state.rows("tasks").associateBy { it.optString("id") }
     var cur = task.optNonNullString("parent")
+    var childProj = task.optString("project")
     repeat(64) {
         if (cur.isEmpty()) return false
         val p = byId[cur] ?: return false
+        if (p.optString("project") != childProj) return false
         if (p.optBoolean("deleted")) return true
+        childProj = p.optString("project")
         cur = p.optNonNullString("parent")
     }
     return false
@@ -880,11 +887,13 @@ class Store(private val ctx: Context) {
                 } else {
                     val parentRow = rows.firstOrNull { it.optString("id") == parId }
                     if (parentRow != null) {
-                        if (before?.optBoolean("deleted") == true && !item.optBoolean("deleted") && parentRow.optBoolean("deleted")) {
+                        if (
+                            before?.optBoolean("deleted") == true &&
+                                !item.optBoolean("deleted") &&
+                                parentRow.optBoolean("deleted") &&
+                                parentRow.optString("project") == item.optString("project")
+                        ) {
                             item.remove("parent")
-                        } else {
-                            // Keep subtasks inside their parent's project.
-                            item.put("project", parentRow.optString("project"))
                         }
                     }
                 }
@@ -893,6 +902,7 @@ class Store(private val ctx: Context) {
                 val restoredNow = before?.optBoolean("deleted") == true && !item.optBoolean("deleted")
                 if (movedProj || trashedNow || restoredNow) {
                     val rootId = item.optString("id")
+                    val origProj = before?.optString("project") ?: item.optString("project")
                     val stack = ArrayDeque<String>()
                     val seen = mutableSetOf(rootId)
                     val descIds = mutableSetOf<String>()
@@ -900,7 +910,7 @@ class Store(private val ctx: Context) {
                     while (stack.isNotEmpty()) {
                         val cur = stack.removeLast()
                         rows.forEach { r ->
-                            if (r.optNonNullString("parent") == cur) {
+                            if (r.optNonNullString("parent") == cur && r.optString("project") == origProj) {
                                 val cid = r.optString("id")
                                 if (seen.add(cid)) {
                                     descIds.add(cid)

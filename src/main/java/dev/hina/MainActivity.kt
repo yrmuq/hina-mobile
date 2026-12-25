@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Menu
@@ -366,6 +367,21 @@ private fun SortIcon(tint: Color = LocalContentColor.current) {
     }
 }
 
+private data class TaskRowMeta(
+    val id: String,
+    val title: String,
+    val day: String,
+    val done: Boolean,
+    val late: Boolean,
+    val sectionHeader: String?,
+    val strikeColor: Color,
+    val prioColor: Color,
+    val dotColor: Color?,
+    val byInitials: String?,
+    val subtitle: String,
+    val selectedIndex: Int,
+)
+
 @Composable
 private fun DrawerRow(
     selected: Boolean,
@@ -378,15 +394,15 @@ private fun DrawerRow(
     val fg = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
     Row(
         Modifier.fillMaxWidth()
-            .padding(vertical = 1.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .padding(vertical = 2.dp)
+            .clip(RoundedCornerShape(12.dp))
             .background(bg)
             .clickable(onClick = onClick)
             .padding(
-                start = if (indent) 26.dp else 10.dp,
-                end = 10.dp,
-                top = 7.dp,
-                bottom = 7.dp,
+                start = if (indent) 30.dp else 12.dp,
+                end = 12.dp,
+                top = 11.dp,
+                bottom = 11.dp,
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -400,8 +416,8 @@ private fun DrawerRow(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     badge,
-                    fontSize = 12.sp,
-                    color = if (selected) fg else MaterialTheme.colorScheme.outline,
+                    fontSize = 14.sp,
+                    color = if (selected) fg else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -452,8 +468,13 @@ private fun Planner(
     var infoBannerSensitive by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var today by remember { mutableStateOf(LocalDate.now()) }
+    val navPrefs = remember { ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE) }
     val collapsed = remember { mutableStateMapOf<String, Boolean>() }
     val collapsedTasks = remember { mutableStateMapOf<String, Boolean>() }
+    val expandedDateTasks = remember { mutableStateMapOf<String, Boolean>() }
+    val showAllSubtasksTasks = remember { mutableStateMapOf<String, Boolean>() }
+    var projectsOpen by remember { mutableStateOf(navPrefs.getBoolean("projects_open", true)) }
+    var tagsOpen by remember { mutableStateOf(navPrefs.getBoolean("tags_open", false)) }
     var archivedOpen by remember { mutableStateOf(false) }
     var lastUndo by remember { mutableStateOf<Triple<String, JSONObject, Boolean>?>(null) }
     var shareTargetWarning by remember { mutableStateOf(false) }
@@ -481,6 +502,26 @@ private fun Planner(
                     }
                 }
             }
+            m
+        }
+    val liveChildrenByParent =
+        remember(tasks, deletedAnc) {
+            val m = HashMap<String, MutableList<JSONObject>>()
+            tasks.forEach { t ->
+                if (!t.optBoolean("deleted") && t.optString("id") !in deletedAnc) {
+                    val par = t.optNonNullString("parent")
+                    if (par.isNotEmpty()) {
+                        m.getOrPut(par) { mutableListOf() }.add(t)
+                    }
+                }
+            }
+            val cmp =
+                compareBy<JSONObject>(
+                    { it.optString("sortOrder", "n") },
+                    { it.optNonNullString("day") },
+                    { it.optString("title") },
+                )
+            m.values.forEach { it.sortWith(cmp) }
             m
         }
 
@@ -962,41 +1003,62 @@ private fun Planner(
                 }
         }
 
+    val isDateView = query.isBlank() && view in setOf("today", "tomorrow", "next")
     val isFlatView =
         query.isNotBlank() ||
             view in setOf("today", "tomorrow", "next", "recurring", "completed", "trash") ||
             view.startsWith("tag:")
     val collapsedSnapshot = collapsedTasks.toMap()
-    val orderedSelected: List<Pair<JSONObject, Int>> =
-        remember(selected, isFlatView, collapsedSnapshot) {
-            if (isFlatView) {
-                selected.map { it to 0 }
-            } else {
-                val visIds = selected.map { it.optString("id") }.toSet()
-                val byParent = mutableMapOf<String, MutableList<JSONObject>>()
-                val roots = mutableListOf<JSONObject>()
-                selected.forEach { t ->
-                    val par = t.optNonNullString("parent")
-                    if (par.isNotEmpty() && par in visIds) {
-                        byParent.getOrPut(par) { mutableListOf() }.add(t)
-                    } else roots.add(t)
-                }
-                val out = mutableListOf<Pair<JSONObject, Int>>()
-                val stack = ArrayDeque<Pair<JSONObject, Int>>()
-                val seen = mutableSetOf<String>()
-                roots.asReversed().forEach { stack.addLast(it to 0) }
-                while (stack.isNotEmpty()) {
-                    val (cur, depth) = stack.removeLast()
-                    val cid = cur.optString("id")
-                    if (!seen.add(cid)) continue
-                    out.add(cur to depth.coerceAtMost(5))
-                    if (collapsedSnapshot[cid] != true) {
-                        byParent[cid]?.asReversed()?.forEach { stack.addLast(it to (depth + 1)) }
+    val expandedDateSnapshot = expandedDateTasks.toMap()
+    val showAllSnapshot = showAllSubtasksTasks.toMap()
+    val treeData: Pair<List<Pair<JSONObject, Int>>, Map<String, Int>> =
+        remember(selected, liveChildrenByParent, isDateView, collapsedSnapshot, expandedDateSnapshot, showAllSnapshot) {
+            val visIds = selected.map { it.optString("id") }.toSet()
+            val roots = selected.filter { t ->
+                val par = t.optNonNullString("parent")
+                par.isEmpty() || par !in visIds
+            }
+            val hiddenCounts = HashMap<String, Int>()
+            val out = mutableListOf<Pair<JSONObject, Int>>()
+            val seen = mutableSetOf<String>()
+            data class Node(val task: JSONObject, val depth: Int, val effParentDay: String, val showAllBranch: Boolean)
+            val stack = ArrayDeque<Node>()
+            roots.asReversed().forEach { t ->
+                val tid = t.optString("id")
+                stack.addLast(Node(t, 0, t.optNonNullString("day"), showAllSnapshot[tid] == true))
+            }
+            while (stack.isNotEmpty()) {
+                val node = stack.removeLast()
+                val cid = node.task.optString("id")
+                if (!seen.add(cid)) continue
+                out.add(node.task to node.depth.coerceAtMost(5))
+                val isExp =
+                    if (isDateView) expandedDateSnapshot[cid] == true
+                    else collapsedSnapshot[cid] != true
+                if (isExp) {
+                    val ch = liveChildrenByParent[cid].orEmpty()
+                    if (ch.isNotEmpty()) {
+                        val ownDay = node.task.optNonNullString("day")
+                        val effDay = ownDay.ifEmpty { node.effParentDay }
+                        val branchAll = node.showAllBranch || showAllSnapshot[cid] == true
+                        val matched = ArrayList<JSONObject>(ch.size)
+                        var hidden = 0
+                        for (c in ch) {
+                            val cday = c.optNonNullString("day")
+                            val ok = !isDateView || branchAll || effDay.isEmpty() || cday.isEmpty() || cday == effDay
+                            if (ok) matched.add(c) else hidden++
+                        }
+                        if (hidden > 0) hiddenCounts[cid] = hidden
+                        for (i in matched.lastIndex downTo 0) {
+                            stack.addLast(Node(matched[i], node.depth + 1, effDay, branchAll))
+                        }
                     }
                 }
-                out
             }
+            out to hiddenCounts
         }
+    val orderedSelected = treeData.first
+    val hiddenSubCounts = treeData.second
 
     val tagCounts =
         remember(tasks, deletedAnc) {
@@ -1039,42 +1101,18 @@ private fun Planner(
         }
 
     val drawerContent: @Composable () -> Unit = {
-        ModalDrawerSheet(Modifier.width(276.dp)) {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp)) {
+        ModalDrawerSheet(Modifier.width(304.dp)) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp)) {
                 Row(
-                    Modifier.fillMaxWidth().padding(start = 8.dp, end = 0.dp, top = 4.dp, bottom = 6.dp),
+                    Modifier.fillMaxWidth().padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         "Hina",
-                        fontSize = 22.sp,
+                        fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    Spacer(Modifier.width(2.dp))
-                    IconButton(
-                        onClick = { if (online) refresh() },
-                        enabled = online && !busy,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            Icons.Rounded.Refresh,
-                            contentDescription = text("Sync|Синхронизация"),
-                            modifier = Modifier.size(20.dp),
-                            tint =
-                                if (online) MaterialTheme.colorScheme.onSurfaceVariant
-                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
-                        )
-                    }
-                    val pendingCount = state.optJSONArray("pending")?.length() ?: 0
-                    if (online && pendingCount > 0) {
-                        Text(
-                            pendingCount.toString(),
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
                     Spacer(Modifier.weight(1f))
                     IconButton(
                         onClick = {
@@ -1083,12 +1121,12 @@ private fun Planner(
                             query = ""
                             scope.launch { drawerState.close() }
                         },
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(42.dp),
                     ) {
                         Icon(
                             Icons.Rounded.Settings,
                             contentDescription = text("Settings|Настройки"),
-                            modifier = Modifier.size(21.dp),
+                            modifier = Modifier.size(24.dp),
                             tint =
                                 if (screen == "settings") MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1111,294 +1149,366 @@ private fun Planner(
                     ) {
                         Text(
                             label(item),
-                            fontSize = 14.sp,
+                            fontSize = 16.sp,
                             fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-                HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                Text(
-                    text("PROJECTS|ПРОЕКТЫ"),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
-                )
-                val visibleProjects = projects.filterNot { isHidden(it) || it.optBoolean("deleted") || it.optBoolean("archived") }
-                val archivedProjects = projects.filter { !isHidden(it) && !it.optBoolean("deleted") && it.optBoolean("archived") }
-                val topProjects =
-                    visibleProjects
-                        .filter { it.optNonNullString("parent").isBlank() }
-                        .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("name") }))
-                topProjects.forEachIndexed { pIdx, p ->
-                    val pid = p.getString("id")
-                    val children =
-                        visibleProjects
-                            .filter { it.optNonNullString("parent") == pid }
-                            .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("name") }))
-                    val isCollapsed = collapsed[pid] == true
-                    val cnt = viewCounts[pid] ?: 0
-                    val isSel = screen == "list" && view == pid
-                    DrawerRow(
-                        selected = isSel,
-                        badge = if (cnt > 0) cnt.toString() else null,
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                val sectionColor = MaterialTheme.colorScheme.onSurface
+                val pendingCount = state.optJSONArray("pending")?.length() ?: 0
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        Modifier.weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                projectsOpen = !projectsOpen
+                                navPrefs.edit().putBoolean("projects_open", projectsOpen).apply()
+                            }
+                            .padding(vertical = 6.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (projectsOpen) "▾ " else "▸ ",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = sectionColor,
+                        )
+                        Text(
+                            text("PROJECTS|ПРОЕКТЫ"),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = sectionColor,
+                        )
+                    }
+                    if (online && pendingCount > 0) {
+                        Text(
+                            pendingCount.toString(),
+                            fontSize = 13.sp,
+                            color = sectionColor,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(end = 2.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = { if (online) refresh() },
+                        enabled = online && !busy,
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Refresh,
+                            contentDescription = text("Sync|Синхронизация"),
+                            modifier = Modifier.size(23.dp),
+                            tint = sectionColor,
+                        )
+                    }
+                    IconButton(
                         onClick = {
-                            view = pid
-                            query = ""
+                            draft = JSONObject().put("icon", "📂").put("color", "")
+                            screen = "project"
                             searchOpen = false
-                            screen = "list"
+                            query = ""
                             scope.launch { drawerState.close() }
                         },
+                        modifier = Modifier.size(38.dp),
                     ) {
-                        if (children.isNotEmpty()) {
-                            Text(
-                                if (isCollapsed) "▸ " else "▾ ",
-                                fontSize = 13.sp,
-                                modifier = Modifier.clickable { collapsed[pid] = !isCollapsed },
-                            )
-                        }
-                        parseColorHex(p.optString("color"))?.let { col ->
-                            Box(Modifier.size(7.dp).background(col, CircleShape))
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text(
-                            "${p.optString("icon")} ${p.optString("name")}",
-                            fontSize = 14.sp,
-                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (pIdx > 0) {
-                            Text(
-                                "↑",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.outline,
-                                modifier =
-                                    Modifier.padding(horizontal = 4.dp).clickable {
-                                        val mutable = topProjects.toMutableList()
-                                        val moved = mutable.removeAt(pIdx)
-                                        mutable.add(pIdx - 1, moved)
-                                        val curState = state
-                                        val prevOrders = topProjects.associate { it.getString("id") to it.optString("sortOrder", "n") }
-                                        runEdit(false) {
-                                            var out = curState
-                                            mutable.forEachIndexed { idx, row ->
-                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
-                                                if (prevOrders[row.getString("id")] != nextSort) {
-                                                    out =
-                                                        store.patchProject(
-                                                            row.getString("id"),
-                                                            JSONObject().put("sortOrder", nextSort),
-                                                        )
-                                                }
-                                            }
-                                            out
-                                        }
-                                    },
-                            )
-                        }
-                        if (pIdx < topProjects.lastIndex) {
-                            Text(
-                                "↓",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.outline,
-                                modifier =
-                                    Modifier.padding(horizontal = 4.dp).clickable {
-                                        val mutable = topProjects.toMutableList()
-                                        val moved = mutable.removeAt(pIdx)
-                                        mutable.add(pIdx + 1, moved)
-                                        val curState = state
-                                        val prevOrders = topProjects.associate { it.getString("id") to it.optString("sortOrder", "n") }
-                                        runEdit(false) {
-                                            var out = curState
-                                            mutable.forEachIndexed { idx, row ->
-                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
-                                                if (prevOrders[row.getString("id")] != nextSort) {
-                                                    out =
-                                                        store.patchProject(
-                                                            row.getString("id"),
-                                                            JSONObject().put("sortOrder", nextSort),
-                                                        )
-                                                }
-                                            }
-                                            out
-                                        }
-                                    },
-                            )
-                        }
-                    }
-                    if (!isCollapsed) {
-                        children.forEachIndexed { cIdx, ch ->
-                            val cid = ch.getString("id")
-                            val ccnt = viewCounts[cid] ?: 0
-                            val chSel = screen == "list" && view == cid
-                            DrawerRow(
-                                selected = chSel,
-                                indent = true,
-                                badge = if (ccnt > 0) ccnt.toString() else null,
-                                onClick = {
-                                    view = cid
-                                    query = ""
-                                    searchOpen = false
-                                    screen = "list"
-                                    scope.launch { drawerState.close() }
-                                },
-                            ) {
-                                parseColorHex(ch.optString("color"))?.let { col ->
-                                    Box(Modifier.size(6.dp).background(col, CircleShape))
-                                    Spacer(Modifier.width(6.dp))
-                                }
-                                Text(
-                                    "${ch.optString("icon")} ${ch.optString("name")}",
-                                    fontSize = 14.sp,
-                                    fontWeight = if (chSel) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (cIdx > 0) {
-                                    Text(
-                                        "↑",
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.outline,
-                                        modifier =
-                                            Modifier.padding(horizontal = 4.dp).clickable {
-                                                val mutable = children.toMutableList()
-                                                val moved = mutable.removeAt(cIdx)
-                                                mutable.add(cIdx - 1, moved)
-                                                val curState = state
-                                                runEdit(false) {
-                                                    var out = curState
-                                                    mutable.forEachIndexed { idx, row ->
-                                                        out =
-                                                            store.patchProject(
-                                                                row.getString("id"),
-                                                                JSONObject().put("sortOrder", String.format(Locale.ROOT, "%06d", idx)),
-                                                            )
-                                                    }
-                                                    out
-                                                }
-                                            },
-                                    )
-                                }
-                                if (cIdx < children.lastIndex) {
-                                    Text(
-                                        "↓",
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.outline,
-                                        modifier =
-                                            Modifier.padding(horizontal = 4.dp).clickable {
-                                                val mutable = children.toMutableList()
-                                                val moved = mutable.removeAt(cIdx)
-                                                mutable.add(cIdx + 1, moved)
-                                                val curState = state
-                                                runEdit(false) {
-                                                    var out = curState
-                                                    mutable.forEachIndexed { idx, row ->
-                                                        out =
-                                                            store.patchProject(
-                                                                row.getString("id"),
-                                                                JSONObject().put("sortOrder", String.format(Locale.ROOT, "%06d", idx)),
-                                                            )
-                                                    }
-                                                    out
-                                                }
-                                            },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                DrawerRow(
-                    selected = false,
-                    onClick = {
-                        draft = JSONObject().put("icon", "📂").put("color", "")
-                        screen = "project"
-                        searchOpen = false
-                        query = ""
-                        scope.launch { drawerState.close() }
-                    },
-                ) {
-                    Text(
-                        text("+ New project|+ Новый проект"),
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                if (archivedProjects.isNotEmpty()) {
-                    DrawerRow(
-                        selected = false,
-                        badge = archivedProjects.size.toString(),
-                        onClick = { archivedOpen = !archivedOpen },
-                    ) {
-                        Text(
-                            (if (archivedOpen) "▾ " else "▸ ") + text("ARCHIVED|АРХИВ"),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.outline,
+                        Icon(
+                            Icons.Rounded.Add,
+                            contentDescription = text("New project|Новый проект"),
+                            modifier = Modifier.size(24.dp),
+                            tint = sectionColor,
                         )
                     }
-                    if (archivedOpen) {
-                        archivedProjects.forEach { ap ->
-                            val aid = ap.getString("id")
-                            val acnt = viewCounts[aid] ?: 0
-                            val aSel = screen == "list" && view == aid
-                            DrawerRow(
-                                selected = aSel,
-                                indent = true,
-                                badge = if (acnt > 0) acnt.toString() else null,
-                                onClick = {
-                                    view = aid
-                                    query = ""
-                                    searchOpen = false
-                                    screen = "list"
-                                    scope.launch { drawerState.close() }
-                                },
-                            ) {
-                                Text(
-                                    "${ap.optString("icon")} ${ap.optString("name")}",
-                                    fontSize = 14.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
                 }
-                if (tagCounts.isNotEmpty()) {
-                    HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                    Text(
-                        text("TAGS|ТЕГИ"),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
-                    )
-                    tagCounts.forEach { (tg, cnt) ->
-                        val key = "tag:$tg"
-                        val tgSel = screen == "list" && view == key
+                val visibleProjects = remember(projects, state) {
+                    projects.filterNot { isHidden(it) || it.optBoolean("deleted") || it.optBoolean("archived") }
+                }
+                val archivedProjects = remember(projects, state) {
+                    projects.filter { !isHidden(it) && !it.optBoolean("deleted") && it.optBoolean("archived") }
+                }
+                val topProjects =
+                    remember(visibleProjects) {
+                        visibleProjects
+                            .filter { it.optNonNullString("parent").isBlank() }
+                            .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("name") }))
+                    }
+                if (projectsOpen) {
+                    topProjects.forEachIndexed { pIdx, p ->
+                        val pid = p.getString("id")
+                        val children =
+                            visibleProjects
+                                .filter { it.optNonNullString("parent") == pid }
+                                .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("name") }))
+                        val isCollapsed = collapsed[pid] == true
+                        val cnt = viewCounts[pid] ?: 0
+                        val isSel = screen == "list" && view == pid
                         DrawerRow(
-                            selected = tgSel,
-                            badge = cnt.toString(),
+                            selected = isSel,
+                            badge = if (cnt > 0) cnt.toString() else null,
                             onClick = {
-                                view = key
+                                view = pid
                                 query = ""
                                 searchOpen = false
                                 screen = "list"
                                 scope.launch { drawerState.close() }
                             },
                         ) {
+                            if (children.isNotEmpty()) {
+                                Text(
+                                    if (isCollapsed) "▸ " else "▾ ",
+                                    fontSize = 16.sp,
+                                    modifier = Modifier.clickable { collapsed[pid] = !isCollapsed },
+                                )
+                            }
+                            parseColorHex(p.optString("color"))?.let { col ->
+                                Box(Modifier.size(9.dp).background(col, CircleShape))
+                                Spacer(Modifier.width(8.dp))
+                            }
                             Text(
-                                "#$tg",
-                                fontSize = 14.sp,
-                                fontWeight = if (tgSel) FontWeight.SemiBold else FontWeight.Normal,
+                                "${p.optString("icon")} ${p.optString("name")}",
+                                fontSize = 16.sp,
+                                fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
+                            if (pIdx > 0) {
+                                Text(
+                                    "↑",
+                                    fontSize = 16.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier =
+                                        Modifier.padding(horizontal = 6.dp).clickable {
+                                            val mutable = topProjects.toMutableList()
+                                            val moved = mutable.removeAt(pIdx)
+                                            mutable.add(pIdx - 1, moved)
+                                            val curState = state
+                                            val prevOrders = topProjects.associate { it.getString("id") to it.optString("sortOrder", "n") }
+                                            runEdit(false) {
+                                                var out = curState
+                                                mutable.forEachIndexed { idx, row ->
+                                                    val nextSort = String.format(Locale.ROOT, "%06d", idx)
+                                                    if (prevOrders[row.getString("id")] != nextSort) {
+                                                        out =
+                                                            store.patchProject(
+                                                                row.getString("id"),
+                                                                JSONObject().put("sortOrder", nextSort),
+                                                            )
+                                                    }
+                                                }
+                                                out
+                                            }
+                                        },
+                                )
+                            }
+                            if (pIdx < topProjects.lastIndex) {
+                                Text(
+                                    "↓",
+                                    fontSize = 16.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier =
+                                        Modifier.padding(horizontal = 6.dp).clickable {
+                                            val mutable = topProjects.toMutableList()
+                                            val moved = mutable.removeAt(pIdx)
+                                            mutable.add(pIdx + 1, moved)
+                                            val curState = state
+                                            val prevOrders = topProjects.associate { it.getString("id") to it.optString("sortOrder", "n") }
+                                            runEdit(false) {
+                                                var out = curState
+                                                mutable.forEachIndexed { idx, row ->
+                                                    val nextSort = String.format(Locale.ROOT, "%06d", idx)
+                                                    if (prevOrders[row.getString("id")] != nextSort) {
+                                                        out =
+                                                            store.patchProject(
+                                                                row.getString("id"),
+                                                                JSONObject().put("sortOrder", nextSort),
+                                                            )
+                                                    }
+                                                }
+                                                out
+                                            }
+                                        },
+                                )
+                            }
+                        }
+                        if (!isCollapsed) {
+                            children.forEachIndexed { cIdx, ch ->
+                                val cid = ch.getString("id")
+                                val ccnt = viewCounts[cid] ?: 0
+                                val chSel = screen == "list" && view == cid
+                                DrawerRow(
+                                    selected = chSel,
+                                    indent = true,
+                                    badge = if (ccnt > 0) ccnt.toString() else null,
+                                    onClick = {
+                                        view = cid
+                                        query = ""
+                                        searchOpen = false
+                                        screen = "list"
+                                        scope.launch { drawerState.close() }
+                                    },
+                                ) {
+                                    parseColorHex(ch.optString("color"))?.let { col ->
+                                        Box(Modifier.size(8.dp).background(col, CircleShape))
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    Text(
+                                        "${ch.optString("icon")} ${ch.optString("name")}",
+                                        fontSize = 15.sp,
+                                        fontWeight = if (chSel) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (cIdx > 0) {
+                                        Text(
+                                            "↑",
+                                            fontSize = 16.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier =
+                                                Modifier.padding(horizontal = 6.dp).clickable {
+                                                    val mutable = children.toMutableList()
+                                                    val moved = mutable.removeAt(cIdx)
+                                                    mutable.add(cIdx - 1, moved)
+                                                    val curState = state
+                                                    runEdit(false) {
+                                                        var out = curState
+                                                        mutable.forEachIndexed { idx, row ->
+                                                            out =
+                                                                store.patchProject(
+                                                                    row.getString("id"),
+                                                                    JSONObject().put("sortOrder", String.format(Locale.ROOT, "%06d", idx)),
+                                                                )
+                                                        }
+                                                        out
+                                                    }
+                                                },
+                                        )
+                                    }
+                                    if (cIdx < children.lastIndex) {
+                                        Text(
+                                            "↓",
+                                            fontSize = 16.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier =
+                                                Modifier.padding(horizontal = 6.dp).clickable {
+                                                    val mutable = children.toMutableList()
+                                                    val moved = mutable.removeAt(cIdx)
+                                                    mutable.add(cIdx + 1, moved)
+                                                    val curState = state
+                                                    runEdit(false) {
+                                                        var out = curState
+                                                        mutable.forEachIndexed { idx, row ->
+                                                            out =
+                                                                store.patchProject(
+                                                                    row.getString("id"),
+                                                                    JSONObject().put("sortOrder", String.format(Locale.ROOT, "%06d", idx)),
+                                                                )
+                                                        }
+                                                        out
+                                                    }
+                                                },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (archivedProjects.isNotEmpty()) {
+                        DrawerRow(
+                            selected = false,
+                            badge = archivedProjects.size.toString(),
+                            onClick = { archivedOpen = !archivedOpen },
+                        ) {
+                            Text(
+                                (if (archivedOpen) "▾ " else "▸ ") + text("ARCHIVED|АРХИВ"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (archivedOpen) {
+                            archivedProjects.forEach { ap ->
+                                val aid = ap.getString("id")
+                                val acnt = viewCounts[aid] ?: 0
+                                val aSel = screen == "list" && view == aid
+                                DrawerRow(
+                                    selected = aSel,
+                                    indent = true,
+                                    badge = if (acnt > 0) acnt.toString() else null,
+                                    onClick = {
+                                        view = aid
+                                        query = ""
+                                        searchOpen = false
+                                        screen = "list"
+                                        scope.launch { drawerState.close() }
+                                    },
+                                ) {
+                                    Text(
+                                        "${ap.optString("icon")} ${ap.optString("name")}",
+                                        fontSize = 15.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tagCounts.isNotEmpty()) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                tagsOpen = !tagsOpen
+                                navPrefs.edit().putBoolean("tags_open", tagsOpen).apply()
+                            }
+                            .padding(vertical = 6.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (tagsOpen) "▾ " else "▸ ",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = sectionColor,
+                        )
+                        Text(
+                            text("TAGS|ТЕГИ"),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = sectionColor,
+                        )
+                    }
+                    if (tagsOpen) {
+                        tagCounts.forEach { (tg, cnt) ->
+                            val key = "tag:$tg"
+                            val tgSel = screen == "list" && view == key
+                            DrawerRow(
+                                selected = tgSel,
+                                badge = cnt.toString(),
+                                onClick = {
+                                    view = key
+                                    query = ""
+                                    searchOpen = false
+                                    screen = "list"
+                                    scope.launch { drawerState.close() }
+                                },
+                            ) {
+                                Text(
+                                    "#$tg",
+                                    fontSize = 16.sp,
+                                    fontWeight = if (tgSel) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -1516,6 +1626,29 @@ private fun Planner(
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (screen == "list") {
+                            val allToggleExp =
+                                if (isDateView) expandedDateTasks.values.any { it }
+                                else collapsedTasks.values.none { it }
+                            IconButton(
+                                onClick = {
+                                    val parentIds = liveChildrenByParent.keys
+                                    if (isDateView) {
+                                        val anyClosed = parentIds.any { expandedDateTasks[it] != true }
+                                        if (anyClosed) parentIds.forEach { expandedDateTasks[it] = true }
+                                        else expandedDateTasks.clear()
+                                    } else {
+                                        val anyCollapsed = parentIds.any { collapsedTasks[it] == true }
+                                        if (anyCollapsed) collapsedTasks.clear()
+                                        else parentIds.forEach { collapsedTasks[it] = true }
+                                    }
+                                },
+                            ) {
+                                Text(
+                                    if (allToggleExp) "▾" else "▸",
+                                    fontSize = 18.sp,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                            }
                             IconButton(onClick = { searchOpen = true }) {
                                 Icon(
                                     Icons.Rounded.Search,
@@ -1996,6 +2129,9 @@ private fun Planner(
                             state = state,
                             t = draft,
                             projects = projects.filterNot { it.optBoolean("deleted") },
+                            allTasks = tasks,
+                            taskById = taskById,
+                            childrenByParent = liveChildrenByParent,
                             shareWarning = shareTargetWarning,
                             onOpenUri = { uri ->
                                 val resolved = resolveMappedFileUri(uri, actCtx)
@@ -2017,7 +2153,7 @@ private fun Planner(
                                 save(child.copyJson().put("deleted", true), closeScreen = false)
                             },
                             onCreateChild = { parentTask, title ->
-                                save(
+                                val child =
                                     JSONObject()
                                         .put("id", uuid())
                                         .put("project", parentTask.optString("project"))
@@ -2025,9 +2161,15 @@ private fun Planner(
                                         .put("title", title)
                                         .put("done", false)
                                         .put("priority", 4)
-                                        .put("sortOrder", "n"),
-                                    closeScreen = false,
-                                )
+                                        .put("sortOrder", "n")
+                                for (k in listOf("day", "time", "zone", "daily", "repeat", "anchorDay", "priority", "color")) {
+                                    if (parentTask.has(k) && !parentTask.isNull(k)) child.put(k, parentTask.get(k))
+                                }
+                                parentTask.optJSONObject("recurrence")?.copyJson()?.let { rec ->
+                                    rec.remove("completedCount")
+                                    child.put("recurrence", rec)
+                                }
+                                save(child, closeScreen = false)
                             },
                             save = {
                                 shareTargetWarning = false
@@ -2043,14 +2185,133 @@ private fun Planner(
                             },
                         )
                     else -> {
-                        val directChildParents =
-                            remember(selected, isFlatView) {
-                                if (isFlatView) emptySet<String>()
-                                else {
-                                    val vis = selected.map { it.optString("id") }.toSet()
-                                    selected.mapNotNull { it.optNonNullString("parent").takeIf { p -> p.isNotEmpty() && p in vis } }.toSet()
+                        val directChildParents = liveChildrenByParent.keys
+                        val memberColors =
+                            remember(projects) {
+                                val m = HashMap<Pair<String, String>, Color>()
+                                projects.forEach { p ->
+                                    val pid = p.optString("id")
+                                    p.rows("members").forEach { mem ->
+                                        parseColorHex(mem.optNonNullString("color"))?.let { col ->
+                                            m[pid to mem.optString("login")] = col
+                                        }
+                                    }
                                 }
+                                m
                             }
+                        val defaultOnSurface = MaterialTheme.colorScheme.onSurface
+                        val defaultOutline = MaterialTheme.colorScheme.outline
+                        val fallbackStrike = remember {
+                            listOf(
+                                Color(0xff9372df),
+                                Color(0xffcd6d40),
+                                Color(0xff368b7a),
+                                Color(0xff527dbb),
+                            )
+                        }
+                        val todayStr = today.toString()
+                        val curLang = UiLang.pref
+                        val rowMetaById =
+                            remember(orderedSelected, selected, projectById, taskById, childCounts, memberColors, today, view, query, isFlatView, defaultOnSurface, defaultOutline, curLang) {
+                                val idxMap = HashMap<String, Int>(selected.size)
+                                selected.forEachIndexed { idx, row -> idxMap[row.optString("id")] = idx }
+                                val m = HashMap<String, TaskRowMeta>(orderedSelected.size)
+                                var seenOverdue = false
+                                var seenToday = false
+                                for ((t, depth) in orderedSelected) {
+                                    val tid = t.optString("id")
+                                    val day = t.optNonNullString("day")
+                                    val done = t.optBoolean("done")
+                                    val late = day.isNotEmpty() && day < todayStr && !done
+                                    val header =
+                                        if (depth == 0 && view == "today" && query.isEmpty()) {
+                                            if (late && !seenOverdue) {
+                                                seenOverdue = true
+                                                text("Overdue|Просроченные")
+                                            } else if (!late && !seenToday) {
+                                                seenToday = true
+                                                label("today")
+                                            } else null
+                                        } else null
+                                    val byName = t.optNonNullString("byName")
+                                    val strikeColor =
+                                        if (done && byName.isNotEmpty()) {
+                                            memberColors[t.optString("project") to byName]
+                                                ?: fallbackStrike[byName.hashCode().and(3)]
+                                        } else defaultOnSurface
+                                    val prioColor =
+                                        when (t.optInt("priority")) {
+                                            1 -> Color(0xffd9383a)
+                                            2 -> Color(0xffec9031)
+                                            3 -> Color(0xff3973ba)
+                                            else -> defaultOutline
+                                        }
+                                    val dotColor = parseColorHex(t.optNonNullString("color"))
+                                    val projName =
+                                        projectById[t.optString("project")]
+                                            ?.let { if (isHidden(it)) "" else "${it.optString("icon")} ${it.optString("name")}" }
+                                            .orEmpty()
+                                    val missedBadge =
+                                        if (late && t.optBoolean("daily")) " ×" + missedCount(t, today) else ""
+                                    val tagsStr = taskTags(t).joinToString(" ") { "#$it" }
+                                    val kidsArr = childCounts[tid]
+                                    val kidsBadge =
+                                        if (kidsArr != null && kidsArr[1] > 0) "${kidsArr[0]}/${kidsArr[1]}" else null
+                                    val parId = t.optNonNullString("parent")
+                                    val parentLabel =
+                                        if (isFlatView && parId.isNotEmpty()) {
+                                            taskById[parId]?.optString("title")?.let { "↳ $it" }
+                                        } else null
+                                    val imgCount = t.optJSONArray("images")?.length() ?: 0
+                                    val cmtCount = t.optJSONArray("comments")?.length() ?: 0
+                                    val extras =
+                                        listOfNotNull(
+                                            if (t.optNonNullString("url").isNotBlank()) "🔗" else null,
+                                            if (t.optNonNullString("fileUrl").isNotBlank()) "📁" else null,
+                                            if (imgCount > 0) "🖼$imgCount" else null,
+                                            if (cmtCount > 0) "💬$cmtCount" else null,
+                                            kidsBadge,
+                                        ).joinToString(" ")
+                                    val compAt = t.optNonNullString("completedAt")
+                                    val compAtBadge =
+                                        if (done && compAt.isNotBlank()) "✓ " + compAt.take(16).replace('T', ' ') else ""
+                                    val compCntBadge =
+                                        t.optInt("completedCount", 0).takeIf { it > 0 }?.let { "↻$it" }.orEmpty()
+                                    val sub =
+                                        listOf(
+                                            day + missedBadge,
+                                            t.optNonNullString("time"),
+                                            compAtBadge,
+                                            compCntBadge,
+                                            projName,
+                                            parentLabel.orEmpty(),
+                                            tagsStr,
+                                            extras,
+                                        )
+                                            .filter { it.isNotBlank() }
+                                            .joinToString(" · ")
+                                    m[tid] =
+                                        TaskRowMeta(
+                                            id = tid,
+                                            title = t.optString("title"),
+                                            day = day,
+                                            done = done,
+                                            late = late,
+                                            sectionHeader = header,
+                                            strikeColor = strikeColor,
+                                            prioColor = prioColor,
+                                            dotColor = dotColor,
+                                            byInitials = if (done && byName.isNotEmpty()) initials(byName) else null,
+                                            subtitle = sub,
+                                            selectedIndex = idxMap[tid] ?: -1,
+                                        )
+                                }
+                                m
+                            }
+                        val taskCardShape = remember { RoundedCornerShape(14.dp) }
+                        val stepPx = with(LocalDensity.current) { 56.dp.toPx() }
+                        val latestSelected = rememberUpdatedState(selected)
+                        val showManualSort = sortMode == "manual" && view != "trash" && query.isBlank()
                         LazyColumn(
                             state = listState,
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -2090,48 +2351,23 @@ private fun Planner(
                                     )
                                 }
                             }
-                            items(orderedSelected, key = { it.first.getString("id") }) { (t, depth) ->
-                                val day = t.optNonNullString("day")
-                                val todayStr = today.toString()
-                                val late = day.isNotEmpty() && day < todayStr && !t.optBoolean("done")
-                                if (
-                                    view == "today" &&
-                                        query.isEmpty() &&
-                                        selected.firstOrNull {
-                                            val d = it.optNonNullString("day")
-                                            (d.isNotEmpty() && d < todayStr && !it.optBoolean("done")) == late
-                                        } == t
-                                ) {
+                            items(
+                                orderedSelected,
+                                key = { it.first.getString("id") },
+                                contentType = { "task" },
+                            ) { (t, depth) ->
+                                val tidStr = t.getString("id")
+                                val meta = rowMetaById[tidStr] ?: return@items
+                                meta.sectionHeader?.let { hdr ->
                                     Text(
-                                        if (late) text("Overdue|Просроченные") else label("today"),
+                                        hdr,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (late) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onBackground,
+                                        color = if (meta.late) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onBackground,
                                         modifier = Modifier.padding(vertical = 6.dp),
                                     )
                                 }
-                                val done = t.optBoolean("done")
-                                val byName = t.optNonNullString("byName")
-                                val memberColor =
-                                    if (done && byName.isNotEmpty()) {
-                                        projects
-                                            .find { it.optString("id") == t.optString("project") }
-                                            ?.rows("members")
-                                            ?.firstOrNull { m -> m.optString("login") == byName }
-                                            ?.optString("color")
-                                            ?.let { parseColorHex(it) }
-                                    } else null
-                                val strikeColor =
-                                    if (done && byName.isNotEmpty()) {
-                                        memberColor
-                                            ?: listOf(
-                                                Color(0xff9372df),
-                                                Color(0xffcd6d40),
-                                                Color(0xff368b7a),
-                                                Color(0xff527dbb),
-                                            )[byName.hashCode().and(3)]
-                                    } else MaterialTheme.colorScheme.onSurface
                                 Surface(
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = taskCardShape,
                                     modifier =
                                         Modifier.fillMaxWidth()
                                             .padding(start = (depth * 20).dp)
@@ -2145,46 +2381,33 @@ private fun Planner(
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Checkbox(
-                                            done,
+                                            meta.done,
                                             { nextDone ->
-                                                val isOnlineRec = nextDone && !done && t.optBoolean("daily") && online
-                                                lastUndo = Triple(t.optString("title"), t.copyJson(), isOnlineRec)
+                                                val isOnlineRec = nextDone && !meta.done && t.optBoolean("daily") && online
+                                                lastUndo = Triple(meta.title, t.copyJson(), isOnlineRec)
                                                 save(t.copyJson().put("done", nextDone), closeScreen = false)
                                             },
-                                            enabled = view != "trash" && !(done && t.optBoolean("daily")),
-                                            colors =
-                                                CheckboxDefaults.colors(
-                                                    uncheckedColor =
-                                                        when (t.optInt("priority")) {
-                                                            1 -> Color(0xffd9383a)
-                                                            2 -> Color(0xffec9031)
-                                                            3 -> Color(0xff3973ba)
-                                                            else -> MaterialTheme.colorScheme.outline
-                                                        }
-                                                ),
+                                            enabled = view != "trash" && !(meta.done && t.optBoolean("daily")),
+                                            colors = CheckboxDefaults.colors(uncheckedColor = meta.prioColor),
                                         )
                                         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                                parseColorHex(t.optString("color"))?.let { col ->
-                                                    Box(
-                                                        Modifier.size(8.dp)
-                                                            .background(col, CircleShape)
-                                                    )
+                                                meta.dotColor?.let { col ->
+                                                    Box(Modifier.size(8.dp).background(col, CircleShape))
                                                     Spacer(Modifier.width(6.dp))
                                                 }
                                                 Text(
-                                                    t.optString("title"),
-                                                    color = strikeColor,
+                                                    meta.title,
+                                                    color = meta.strikeColor,
                                                     fontWeight = FontWeight.Medium,
-                                                    textDecoration =
-                                                        if (done) TextDecoration.LineThrough else null,
+                                                    textDecoration = if (meta.done) TextDecoration.LineThrough else null,
                                                     modifier = Modifier.weight(1f, fill = false),
                                                 )
-                                                if (done && byName.isNotEmpty()) {
+                                                meta.byInitials?.let { init ->
                                                     Spacer(Modifier.width(6.dp))
-                                                    Surface(color = strikeColor, shape = CircleShape) {
+                                                    Surface(color = meta.strikeColor, shape = CircleShape) {
                                                         Text(
-                                                            initials(byName),
+                                                            init,
                                                             color = Color.White,
                                                             fontSize = 10.sp,
                                                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
@@ -2192,76 +2415,51 @@ private fun Planner(
                                                     }
                                                 }
                                             }
-                                            val projName =
-                                                projectById[t.optString("project")]
-                                                    ?.let {
-                                                        if (isHidden(it)) "" else "${it.optString("icon")} ${it.optString("name")}"
-                                                    }
-                                                    .orEmpty()
-                                            val missedBadge =
-                                                if (late && t.optBoolean("daily"))
-                                                    " ×" + missedCount(t, today)
-                                                else ""
-                                            val tagsStr = taskTags(t).joinToString(" ") { "#$it" }
-                                            val kidsArr = childCounts[t.optString("id")]
-                                            val kidsBadge =
-                                                if (kidsArr != null && kidsArr[1] > 0) "${kidsArr[0]}/${kidsArr[1]}"
-                                                else null
-                                            val parentLabel =
-                                                if (isFlatView && t.optNonNullString("parent").isNotEmpty())
-                                                    taskById[t.optNonNullString("parent")]
-                                                        ?.optString("title")
-                                                        ?.let { "↳ $it" }
-                                                else null
-                                            val extras =
-                                                listOfNotNull(
-                                                    if (t.optString("url").isNotBlank()) "🔗" else null,
-                                                    if (t.optString("fileUrl").isNotBlank()) "📁" else null,
-                                                    t.rows("images").takeIf { it.isNotEmpty() }?.let { "🖼${it.size}" },
-                                                    t.rows("comments").takeIf { it.isNotEmpty() }?.let { "💬${it.size}" },
-                                                    kidsBadge,
-                                                ).joinToString(" ")
-                                            val compAtBadge =
-                                                if (done && t.optNonNullString("completedAt").isNotBlank()) {
-                                                    "✓ " + t.optNonNullString("completedAt").take(16).replace('T', ' ')
-                                                } else ""
-                                            val compCntBadge =
-                                                t.optInt("completedCount", 0).takeIf { it > 0 }?.let { "↻$it" }.orEmpty()
-                                            val sub =
-                                                listOf(day + missedBadge, t.optNonNullString("time"), compAtBadge, compCntBadge, projName, parentLabel.orEmpty(), tagsStr, extras)
-                                                    .filter { it.isNotBlank() }
-                                                    .joinToString(" · ")
-                                            if (sub.isNotEmpty()) {
+                                            if (meta.subtitle.isNotEmpty()) {
                                                 Text(
-                                                    sub,
-                                                    color =
-                                                        if (late) MaterialTheme.colorScheme.error
-                                                        else MaterialTheme.colorScheme.outline,
+                                                    meta.subtitle,
+                                                    color = if (meta.late) MaterialTheme.colorScheme.error else defaultOutline,
                                                     fontSize = 12.sp,
                                                 )
                                             }
                                         }
-                                        val tidStr = t.optString("id")
                                         if (tidStr in directChildParents) {
-                                            val isCol = collapsedTasks[tidStr] == true
+                                            val isExp =
+                                                if (isDateView) expandedDateTasks[tidStr] == true
+                                                else collapsedTasks[tidStr] != true
+                                            if (isDateView && isExp) {
+                                                val showAllOn = showAllSubtasksTasks[tidStr] == true
+                                                val hiddenCnt = hiddenSubCounts[tidStr] ?: 0
+                                                if (showAllOn && meta.day.isNotEmpty()) {
+                                                    TextButton(
+                                                        onClick = { showAllSubtasksTasks[tidStr] = false },
+                                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                    ) { Text(text("Match date|По дате"), fontSize = 11.sp) }
+                                                } else if (hiddenCnt > 0) {
+                                                    TextButton(
+                                                        onClick = { showAllSubtasksTasks[tidStr] = true },
+                                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                    ) { Text(text("All +$hiddenCnt|Все +$hiddenCnt"), fontSize = 11.sp) }
+                                                }
+                                            }
                                             IconButton(
-                                                onClick = { collapsedTasks[tidStr] = !isCol },
+                                                onClick = {
+                                                    if (isDateView) expandedDateTasks[tidStr] = !isExp
+                                                    else collapsedTasks[tidStr] = isExp
+                                                },
                                                 modifier = Modifier.size(32.dp),
-                                            ) { Text(if (isCol) "▸" else "▾", fontSize = 14.sp) }
+                                            ) { Text(if (isExp) "▾" else "▸", fontSize = 14.sp) }
                                         }
-                                        if (sortMode == "manual" && view != "trash" && query.isBlank()) {
-                                            val curIdx = selected.indexOfFirst { it.optString("id") == tidStr }
-                                            val latestSelected = rememberUpdatedState(selected)
-                                            val latestIdx = rememberUpdatedState(curIdx)
-                                            val stepPx = with(LocalDensity.current) { 56.dp.toPx() }
-                                            var dragAcc by remember(tidStr) { mutableStateOf(0f) }
+                                        if (showManualSort) {
+                                            val curIdx = meta.selectedIndex
                                             Text(
                                                 "≡",
                                                 fontSize = 18.sp,
-                                                color = MaterialTheme.colorScheme.outline,
+                                                color = defaultOutline,
                                                 modifier =
                                                     Modifier.padding(horizontal = 4.dp)
                                                         .pointerInput(tidStr) {
+                                                            var dragAcc = 0f
                                                             detectVerticalDragGestures(
                                                                 onDragEnd = { dragAcc = 0f },
                                                                 onDragCancel = { dragAcc = 0f },
@@ -2276,7 +2474,7 @@ private fun Planner(
                                                                 if (dir != 0) {
                                                                     dragAcc = 0f
                                                                     val listNow = latestSelected.value
-                                                                    val from = latestIdx.value
+                                                                    val from = listNow.indexOfFirst { it.optString("id") == tidStr }
                                                                     val to = from + dir
                                                                     if (from in listNow.indices && to in listNow.indices) {
                                                                         val mutable = listNow.toMutableList()
@@ -2302,11 +2500,12 @@ private fun Planner(
                                             if (curIdx > 0) {
                                                 IconButton(
                                                     onClick = {
-                                                        val mutable = selected.toMutableList()
+                                                        val listNow = latestSelected.value
+                                                        val mutable = listNow.toMutableList()
                                                         val moved = mutable.removeAt(curIdx)
                                                         mutable.add(curIdx - 1, moved)
                                                         val curState = state
-                                                        val prevOrders = selected.associate { it.optString("id") to it.optString("sortOrder", "n") }
+                                                        val prevOrders = listNow.associate { it.optString("id") to it.optString("sortOrder", "n") }
                                                         runEdit(false) {
                                                             var out = curState
                                                             mutable.forEachIndexed { idx, row ->
@@ -2324,11 +2523,12 @@ private fun Planner(
                                             if (curIdx in 0 until selected.lastIndex) {
                                                 IconButton(
                                                     onClick = {
-                                                        val mutable = selected.toMutableList()
+                                                        val listNow = latestSelected.value
+                                                        val mutable = listNow.toMutableList()
                                                         val moved = mutable.removeAt(curIdx)
                                                         mutable.add(curIdx + 1, moved)
                                                         val curState = state
-                                                        val prevOrders = selected.associate { it.optString("id") to it.optString("sortOrder", "n") }
+                                                        val prevOrders = listNow.associate { it.optString("id") to it.optString("sortOrder", "n") }
                                                         runEdit(false) {
                                                             var out = curState
                                                             mutable.forEachIndexed { idx, row ->
@@ -3181,6 +3381,9 @@ private fun EditTask(
     state: JSONObject,
     t: JSONObject,
     projects: List<JSONObject>,
+    allTasks: List<JSONObject>,
+    taskById: Map<String, JSONObject>,
+    childrenByParent: Map<String, List<JSONObject>>,
     shareWarning: Boolean,
     onOpenUri: (String) -> Unit,
     onOpenTask: (JSONObject) -> Unit,
@@ -3468,30 +3671,55 @@ private fun EditTask(
             }
         }
 
-        // Parent link / searchable reparent selector
+        // Parent link / lazy searchable reparent selector (O(1) lookup, candidates built only when opened)
         val parentTaskId = b.optNonNullString("parent")
+        var parentPickerOpen by remember(taskKey) { mutableStateOf(false) }
         var reparentQuery by remember(taskKey) { mutableStateOf("") }
-        val myDescs = remember(taskKey, state) { descendantIds(state, b.optString("id")) }
-        val reparentCandidates =
-            state.rows("tasks")
-                .filter {
-                    val cid = it.optString("id")
-                    !it.optBoolean("deleted") &&
-                        it.optString("project") == b.optString("project") &&
-                        cid != b.optString("id") &&
-                        cid !in myDescs &&
-                        (reparentQuery.isBlank() || it.optString("title").contains(reparentQuery, ignoreCase = true))
-                }
-                .take(30)
         if (parentTaskId.isNotEmpty()) {
-            state.rows("tasks").firstOrNull { it.optString("id") == parentTaskId }?.let { par ->
+            taskById[parentTaskId]?.let { par ->
                 TextButton(onClick = { onOpenTask(par) }) {
                     Text("← ${par.optString("title")}")
                 }
             }
         }
-        if (reparentCandidates.isNotEmpty() || parentTaskId.isNotEmpty() || reparentQuery.isNotBlank()) {
-            Text(text("Parent task|Родительская задача"), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+        val showParentPicker = parentPickerOpen || reparentQuery.isNotBlank()
+        FilterChip(
+            selected = showParentPicker,
+            onClick = { parentPickerOpen = !parentPickerOpen },
+            label = { Text(text("Change parent|Выбрать родителя")) },
+        )
+        if (showParentPicker) {
+            val myId = b.optString("id")
+            val myProj = b.optString("project")
+            val myDescs =
+                remember(taskKey, childrenByParent) {
+                    val out = HashSet<String>()
+                    if (myId.isNotEmpty()) {
+                        val stack = ArrayDeque<String>()
+                        stack.addLast(myId)
+                        while (stack.isNotEmpty()) {
+                            val cur = stack.removeLast()
+                            childrenByParent[cur].orEmpty().forEach { c ->
+                                val cid = c.optString("id")
+                                if (out.add(cid)) stack.addLast(cid)
+                            }
+                        }
+                    }
+                    out
+                }
+            val projNameMap = remember(projects) { projects.associate { it.optString("id") to it.optString("name") } }
+            val reparentCandidates =
+                remember(allTasks, myId, myDescs, reparentQuery) {
+                    allTasks
+                        .filter {
+                            val cid = it.optString("id")
+                            !it.optBoolean("deleted") &&
+                                cid != myId &&
+                                cid !in myDescs &&
+                                (reparentQuery.isBlank() || it.optString("title").contains(reparentQuery, ignoreCase = true))
+                        }
+                        .take(30)
+                }
             Field("Search parent|Поиск родителя", reparentQuery) { reparentQuery = it }
             Strip {
                 FilterChip(
@@ -3501,45 +3729,59 @@ private fun EditTask(
                 )
                 reparentCandidates.forEach { cand ->
                     val cid = cand.getString("id")
+                    val cproj = cand.optString("project")
+                    val baseTitle = cand.optString("title").take(18)
+                    val chipText =
+                        if (cproj != myProj) {
+                            "$baseTitle · ${projNameMap[cproj].orEmpty().take(10)}"
+                        } else baseTitle
                     FilterChip(
                         selected = parentTaskId == cid,
                         onClick = { set("parent", cid) },
-                        label = { Text(cand.optString("title").take(18)) },
+                        label = { Text(chipText) },
                     )
                 }
             }
         }
 
-        // Full-fledged child tasks
+        // All subtasks shown on demand regardless of date or recurrence
+        var subtasksOpen by remember(taskKey) { mutableStateOf(false) }
         var child by remember(taskKey) { mutableStateOf("") }
-        val children = childTasks(state, b.optString("id"))
-        Text(text("Subtasks|Подзадачи"), fontWeight = FontWeight.Medium)
-        children.forEach { item ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(
-                    item.optBoolean("done"),
-                    { done -> onToggleChild(item, done) },
-                    enabled = !(item.optBoolean("done") && item.optBoolean("daily")),
-                )
-                Text(
-                    buildString {
-                        append(item.optString("title"))
-                        if (item.optNonNullString("day").isNotEmpty()) append(" · ${item.optNonNullString("day")}")
-                    },
-                    Modifier.weight(1f).clickable { onOpenTask(item) },
-                )
-                TextButton({ onDeleteChild(item) }) { Text("×") }
-            }
+        val children = childrenByParent[b.optString("id")].orEmpty()
+        OutlinedButton(onClick = { subtasksOpen = !subtasksOpen }) {
+            Text(
+                if (subtasksOpen) text("Hide subtasks|Скрыть подзадачи") + " (${children.size})"
+                else text("All subtasks|Все подзадачи") + " (${children.size})"
+            )
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { Field("Subtask|Подзадача", child) { child = it.take(2000) } }
-            TextButton(
-                {
-                    onCreateChild(b, child.trim())
-                    child = ""
-                },
-                enabled = child.isNotBlank() && b.optString("id").isNotEmpty(),
-            ) { Text("+") }
+        if (subtasksOpen) {
+            children.forEach { item ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        item.optBoolean("done"),
+                        { done -> onToggleChild(item, done) },
+                        enabled = !(item.optBoolean("done") && item.optBoolean("daily")),
+                    )
+                    Text(
+                        buildString {
+                            append(item.optString("title"))
+                            if (item.optNonNullString("day").isNotEmpty()) append(" · ${item.optNonNullString("day")}")
+                        },
+                        Modifier.weight(1f).clickable { onOpenTask(item) },
+                    )
+                    TextButton({ onDeleteChild(item) }) { Text("×") }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Field("Subtask|Подзадача", child) { child = it.take(2000) } }
+                TextButton(
+                    {
+                        onCreateChild(b, child.trim())
+                        child = ""
+                    },
+                    enabled = child.isNotBlank() && b.optString("id").isNotEmpty(),
+                ) { Text("+") }
+            }
         }
 
         // Markdown Description with Preview toggle
