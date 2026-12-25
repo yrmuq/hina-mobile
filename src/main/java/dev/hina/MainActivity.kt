@@ -432,6 +432,8 @@ private fun Planner(
     }
 
     var preview by remember { mutableStateOf<Preview?>(null) }
+    var caldavOpen by remember { mutableStateOf(false) }
+    var caldavBusy by remember { mutableStateOf(false) }
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null)
@@ -447,7 +449,7 @@ private fun Planner(
                                         val n = r.read(buffer)
                                         if (n < 0) break
                                         b.append(buffer, 0, n)
-                                        require(b.length <= 4_000_000)
+                                        require(b.length <= 32_000_000)
                                     }
                                     parseCalendar(b.toString())
                                 }
@@ -458,21 +460,130 @@ private fun Planner(
                 }
         }
 
+    if (caldavOpen) {
+        var davUrl by remember { mutableStateOf("https://") }
+        var davUser by remember { mutableStateOf("") }
+        var davPass by remember { mutableStateOf("") }
+        var davErr by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = {
+                if (!caldavBusy) {
+                    davPass = ""
+                    caldavOpen = false
+                }
+            },
+            title = { Text(text("Import from CalDAV|Импорт из CalDAV")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text("One-time import only. Credentials are not saved.|Только разовый импорт. Логин и пароль не сохраняются."),
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Field("CalDAV server URL (e.g. Baikal)|Адрес сервера CalDAV (напр. Baikal)", davUrl) { davUrl = it }
+                    Field("Username|Имя пользователя", davUser) { davUser = it }
+                    OutlinedTextField(
+                        value = davPass,
+                        onValueChange = { davPass = it },
+                        label = { Text(text("Password|Пароль")) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (davErr.isNotEmpty()) {
+                        Text(davErr, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !caldavBusy,
+                    onClick = {
+                        val u = davUrl
+                        val usr = davUser
+                        val pwd = davPass
+                        davPass = ""
+                        davErr = ""
+                        caldavBusy = true
+                        scope.launch {
+                            try {
+                                val res = withContext(Dispatchers.IO) { fetchCalDavPreview(u, usr, pwd) }
+                                caldavBusy = false
+                                caldavOpen = false
+                                preview = res
+                            } catch (e: Exception) {
+                                caldavBusy = false
+                                davErr =
+                                    e.message?.takeIf { it.startsWith("HINA-") }
+                                        ?: text("HINA-MOB08 CalDAV import failed|HINA-MOB08 Не удалось загрузить из CalDAV")
+                            }
+                        }
+                    },
+                ) { Text(if (caldavBusy) "..." else text("Load preview|Загрузить предпросмотр")) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !caldavBusy,
+                    onClick = {
+                        davPass = ""
+                        caldavOpen = false
+                    },
+                ) { Text(text("Cancel|Отмена")) }
+            },
+        )
+    }
+
     preview?.let { p ->
+        val dups = remember(p, state) { store.countImportDuplicates(state, p) }
+        val newTasks = (p.tasks.size - dups).coerceAtLeast(0)
+        val totalSubs = p.tasks.sumOf { it.subtasks?.length() ?: 0 }
         AlertDialog(
             onDismissRequest = { preview = null },
-            title = { Text("ICS · " + p.tasks.size) },
+            title = { Text("${if (p.source == "caldav") "CalDAV" else "ICS"} · $newTasks") },
             text = {
-                Text(
-                    text("Ready to import tasks (skipped)|Готово к импорту задач (пропущено)") +
-                        ": ${p.tasks.size} (${p.skipped})"
-                )
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text("Tasks|Задач") + ": $newTasks · " +
+                            text("Subtasks|Подзадач") + ": $totalSubs · " +
+                            text("Duplicates|Дублей") + ": $dups · " +
+                            text("Skipped|Пропущено") + ": ${p.skipped}",
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp,
+                    )
+                    if (p.source == "caldav") {
+                        if (p.lists.isEmpty()) {
+                            Text(text("No task lists found|Списки задач не найдены"), fontSize = 13.sp)
+                        } else {
+                            Text(text("Projects to import|Проекты для импорта"), fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            p.lists.forEach { l ->
+                                Text(
+                                    "• ${l.name} — ${l.tasks.size} (${text("Subtasks|Подзадач")}: ${l.subtasks}, ${text("Done|Выполнено")}: ${l.done})",
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
+                    if (p.warnings.isNotEmpty()) {
+                        Text(
+                            text("Warnings|Предупреждения"),
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        p.warnings.take(12).forEach { w ->
+                            Text("⚠ $w", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         preview = null
-                        runEdit { store.importCalendar(profile, p.tasks) }
+                        runEdit { store.importCalendar(profile, p) }
                     }
                 ) { Text(text("Import|Импортировать")) }
             },
@@ -1028,6 +1139,7 @@ private fun Planner(
                             },
                             onError = { status = it },
                             onImportIcs = { picker.launch(arrayOf("*/*")) },
+                            onImportCalDav = { caldavOpen = true },
                             onLocal = { runEdit { store.local() } },
                             onLogout = { runEdit { store.logout() } },
                             onLogin = { host, c ->
@@ -1317,6 +1429,7 @@ private fun SettingsScreen(
     onInfo: (String, Boolean) -> Unit,
     onError: (String) -> Unit,
     onImportIcs: () -> Unit,
+    onImportCalDav: () -> Unit,
     onLocal: () -> Unit,
     onLogout: () -> Unit,
     onLogin: (String, JSONObject) -> Unit,
@@ -1334,6 +1447,7 @@ private fun SettingsScreen(
     var recovery by remember { mutableStateOf("") }
     var invite by remember { mutableStateOf("") }
     var tokName by remember { mutableStateOf("n8n") }
+    var tokNeverExpires by remember { mutableStateOf(false) }
     var sessions by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var grants by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var remCodes by remember { mutableStateOf(0) }
@@ -1476,12 +1590,17 @@ private fun SettingsScreen(
             HorizontalDivider()
             Text(text("Integration tokens (n8n / MCP)|Токены интеграций (n8n / MCP)"), fontWeight = FontWeight.Bold)
             Field("Token name|Название токена", tokName) { tokName = it }
+            FilterChip(
+                selected = tokNeverExpires,
+                onClick = { tokNeverExpires = !tokNeverExpires },
+                label = { Text(text("No expiration|Без срока")) },
+            )
             Strip {
                 Button(
                     onClick = {
                         scope.launch {
                             try {
-                                val res = withContext(Dispatchers.IO) { store.createGrant("api", tokName) }
+                                val res = withContext(Dispatchers.IO) { store.createGrant("api", tokName, tokNeverExpires) }
                                 onInfo("API token: " + res.getString("token"), true)
                                 grants = withContext(Dispatchers.IO) { store.listGrants().rows("grants") }
                             } catch (e: Exception) {
@@ -1494,7 +1613,7 @@ private fun SettingsScreen(
                     onClick = {
                         scope.launch {
                             try {
-                                val res = withContext(Dispatchers.IO) { store.createGrant("mcp", tokName) }
+                                val res = withContext(Dispatchers.IO) { store.createGrant("mcp", tokName, tokNeverExpires) }
                                 onInfo("MCP token: " + res.getString("token"), true)
                                 grants = withContext(Dispatchers.IO) { store.listGrants().rows("grants") }
                             } catch (e: Exception) {
@@ -1505,8 +1624,18 @@ private fun SettingsScreen(
                 ) { Text("+ MCP") }
             }
             grants.forEach { g ->
+                val expLabel =
+                    if (g.isNull("expires") || g.optString("expires").isBlank()) {
+                        text("No expiration|Без срока")
+                    } else {
+                        g.optString("expires").take(10)
+                    }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("${g.optString("name")} [${g.optString("kind")}]", Modifier.weight(1f), fontSize = 13.sp)
+                    Text(
+                        "${g.optString("name")} [${g.optString("kind")}] · $expLabel",
+                        Modifier.weight(1f),
+                        fontSize = 13.sp,
+                    )
                     TextButton(
                         onClick = {
                             scope.launch {
@@ -1520,7 +1649,10 @@ private fun SettingsScreen(
         }
 
         HorizontalDivider()
-        TextButton(onClick = onImportIcs) { Text(text("Import ICS file|Импорт ICS-файла")) }
+        Strip {
+            TextButton(onClick = onImportIcs) { Text(text("Import ICS file|Импорт ICS-файла")) }
+            TextButton(onClick = onImportCalDav) { Text(text("Import from CalDAV|Импорт из CalDAV")) }
+        }
         Spacer(Modifier.height(48.dp))
     }
 }

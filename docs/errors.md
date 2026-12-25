@@ -9,3 +9,4 @@
 | `HINA-MOB05` | ICS calendar import parse or file size limit error |
 | `HINA-MOB06` | Push transport registration error (FCM, UnifiedPush, or DirectSync) |
 | `HINA-MOB07` | External URL or file/SMB/NFS resource open failure |
+| `HINA-MOB08` | CalDAV discovery, authentication, or task import error |

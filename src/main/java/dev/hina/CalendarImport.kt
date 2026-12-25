@@ -1,7 +1,11 @@
 package dev.hina
 
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import org.json.JSONArray
@@ -19,12 +23,227 @@ data class Candidate(
     val tags: String = "",
     val priority: Int = 4,
     val offset: String = "",
+    val reminders: List<Int> = emptyList(),
+    val anchorDay: Int? = null,
     val recurrence: JSONObject? = null,
+    val subtasks: JSONArray? = null,
 )
 
-data class Preview(val tasks: List<Candidate>, val skipped: Int)
+data class ImportList(
+    val name: String,
+    val color: String,
+    val tasks: List<Candidate>,
+    val skipped: Int,
+    val subtasks: Int,
+    val done: Int,
+)
 
-private fun parseRrule(raw: String): JSONObject? {
+data class Preview(
+    val tasks: List<Candidate>,
+    val skipped: Int,
+    val warnings: List<String> = emptyList(),
+    val lists: List<ImportList> = emptyList(),
+    val source: String = "ics",
+)
+
+private const val MAX_CAL_BYTES = 32_000_000
+private const val MAX_TASKS_PER_LIST = 50_000
+private const val MAX_REMINDERS = 20
+private const val MAX_SUBTASKS = 100
+
+private data class PropVal(
+    val value: String,
+    val valueParam: String? = null,
+    val tzidParam: String? = null,
+)
+
+private class ImportStats {
+    var skipped = 0
+    var eventsSkipped = 0
+    var cancelledSkipped = 0
+    var tzConverted = 0
+    var dtstartCollapsed = 0
+    var unsupportedRrule = 0
+    var recurringNoDate = 0
+    var ignoredAlarms = 0
+    var flattenedSubtaskNotes = 0
+    val unknownTzids = sortedSetOf<String>()
+
+    fun warnings(): List<String> {
+        val out = mutableListOf<String>()
+        if (tzConverted > 0) out.add("Converted $tzConverted UTC/TZID timestamps to local time")
+        if (unknownTzids.isNotEmpty())
+            out.add("Unknown timezone(s) kept as wall time: ${unknownTzids.joinToString(", ")}")
+        if (dtstartCollapsed > 0) out.add("DTSTART omitted on $dtstartCollapsed tasks that also had DUE")
+        if (unsupportedRrule > 0) out.add("Skipped $unsupportedRrule tasks with unsupported recurrence rules")
+        if (recurringNoDate > 0) out.add("Skipped $recurringNoDate recurring tasks without due or start date")
+        if (cancelledSkipped > 0) out.add("Skipped $cancelledSkipped cancelled tasks")
+        if (eventsSkipped > 0) out.add("Ignored $eventsSkipped calendar events")
+        if (ignoredAlarms > 0) out.add("Ignored $ignoredAlarms unsupported/absolute reminders")
+        if (flattenedSubtaskNotes > 0)
+            out.add("Flattened $flattenedSubtaskNotes subtasks that had extra metadata (notes/dates)")
+        return out
+    }
+}
+
+private fun unescapeIcal(raw: String): String {
+    val sb = StringBuilder(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        val ch = raw[i]
+        if (ch == '\\' && i + 1 < raw.length) {
+            when (val next = raw[i + 1]) {
+                'n', 'N' -> sb.append('\n')
+                ',' -> sb.append(',')
+                ';' -> sb.append(';')
+                '\\' -> sb.append('\\')
+                else -> {
+                    sb.append('\\')
+                    sb.append(next)
+                }
+            }
+            i += 2
+        } else {
+            sb.append(ch)
+            i++
+        }
+    }
+    return sb.toString()
+}
+
+private fun parseParam(keyAndParams: String, wanted: String): String? {
+    val parts = keyAndParams.split(';')
+    for (idx in 1 until parts.size) {
+        val seg = parts[idx]
+        val eq = seg.indexOf('=')
+        if (eq > 0 && seg.substring(0, eq).trim().equals(wanted, ignoreCase = true)) {
+            return seg.substring(eq + 1).trim().trim('"')
+        }
+    }
+    return null
+}
+
+private fun parseUtcOffset(raw: String): ZoneOffset? {
+    val s = raw.trim()
+    val sign =
+        when {
+            s.startsWith('+') -> 1
+            s.startsWith('-') -> -1
+            else -> return null
+        }
+    val digits = s.drop(1).filter { it.isDigit() }
+    if (digits.length != 4 && digits.length != 6) return null
+    val h = digits.substring(0, 2).toIntOrNull() ?: return null
+    val m = digits.substring(2, 4).toIntOrNull() ?: return null
+    val sec = if (digits.length == 6) digits.substring(4, 6).toIntOrNull() ?: return null else 0
+    if (h > 23 || m > 59 || sec > 59) return null
+    return runCatching { ZoneOffset.ofTotalSeconds(sign * (h * 3600 + m * 60 + sec)) }.getOrNull()
+}
+
+private fun parseVTimezones(unfolded: String): Map<String, ZoneOffset> {
+    val map = mutableMapOf<String, ZoneOffset>()
+    var inVz = false
+    var inStd = false
+    var tzid = ""
+    var offset: ZoneOffset? = null
+    for (line in unfolded.lineSequence()) {
+        when (line.trimEnd()) {
+            "BEGIN:VTIMEZONE" -> {
+                inVz = true
+                inStd = false
+                tzid = ""
+                offset = null
+            }
+            "END:VTIMEZONE" -> {
+                if (inVz && tzid.isNotEmpty() && offset != null) map[tzid] = offset
+                inVz = false
+            }
+            "BEGIN:STANDARD" -> if (inVz) inStd = true
+            "END:STANDARD" -> if (inVz) inStd = false
+            else ->
+                if (inVz && line.contains(':')) {
+                    val key = line.substringBefore(':').substringBefore(';').uppercase()
+                    val v = line.substringAfter(':').trim()
+                    if (key == "TZID") tzid = v
+                    else if (key == "TZOFFSETTO" && (inStd || offset == null)) {
+                        parseUtcOffset(v)?.let { offset = it }
+                    }
+                }
+        }
+    }
+    return map
+}
+
+private fun resolveZone(tzid: String, vtz: Map<String, ZoneOffset>): ZoneId? {
+    val clean = tzid.trim()
+    if (clean.uppercase() in setOf("UTC", "GMT", "ETC/UTC", "ETC/GMT", "Z")) return ZoneOffset.UTC
+    runCatching { ZoneId.of(clean) }.getOrNull()?.let {
+        return it
+    }
+    return vtz[clean]
+}
+
+private fun parseIcalDatetime(
+    raw: String,
+    valueParam: String?,
+    tzidParam: String?,
+    vtz: Map<String, ZoneOffset>,
+    targetZone: ZoneId,
+    stats: ImportStats,
+): Pair<LocalDate, String>? {
+    val s = raw.trim()
+    if (s.length < 8) return null
+    val date =
+        runCatching { LocalDate.parse(s.take(8), DateTimeFormatter.BASIC_ISO_DATE) }.getOrNull()
+            ?: return null
+    if (valueParam?.equals("DATE", ignoreCase = true) == true || 'T' !in s) {
+        return date to ""
+    }
+    val isUtc = s.endsWith('Z', ignoreCase = true)
+    val timeDigits = s.substringAfter('T').trimEnd('Z', 'z')
+    if (timeDigits.length < 4 || !timeDigits.take(4).all(Char::isDigit)) return null
+    val h = timeDigits.substring(0, 2).toIntOrNull() ?: return null
+    val m = timeDigits.substring(2, 4).toIntOrNull() ?: return null
+    val sec =
+        if (timeDigits.length >= 6 && timeDigits.substring(4, 6).all(Char::isDigit))
+            timeDigits.substring(4, 6).toIntOrNull() ?: 0
+        else 0
+    if (h !in 0..23 || m !in 0..59 || sec !in 0..59) return null
+    val naive = LocalDateTime.of(date, LocalTime.of(h, m, sec))
+    if (isUtc) {
+        val local = Instant.from(naive.atOffset(ZoneOffset.UTC)).atZone(targetZone)
+        stats.tzConverted++
+        return local.toLocalDate() to String.format("%02d:%02d", local.hour, local.minute)
+    }
+    if (!tzidParam.isNullOrBlank()) {
+        val srcZone = resolveZone(tzidParam, vtz)
+        if (srcZone != null) {
+            val local = naive.atZone(srcZone).withZoneSameInstant(targetZone)
+            if (local.toLocalDateTime() != naive) stats.tzConverted++
+            return local.toLocalDate() to String.format("%02d:%02d", local.hour, local.minute)
+        }
+        stats.unknownTzids.add(tzidParam)
+    }
+    return date to String.format("%02d:%02d", h, m)
+}
+
+private fun parseOrdinalWeekday(token: String): Pair<Int?, String>? {
+    val t = token.trim().uppercase()
+    if (t.length < 2) return null
+    val wd = t.takeLast(2)
+    if (wd !in setOf("MO", "TU", "WE", "TH", "FR", "SA", "SU")) return null
+    val numPart = t.dropLast(2)
+    if (numPart.isEmpty()) return null to wd
+    val n = numPart.toIntOrNull() ?: return null
+    if (n == 0 || n !in -5..5) return null
+    return n to wd
+}
+
+private fun parseRrule(
+    raw: String,
+    vtz: Map<String, ZoneOffset>,
+    targetZone: ZoneId,
+): Pair<JSONObject, Int?>? {
     if (raw.isBlank()) return null
     val parts =
         raw.split(';').mapNotNull { seg ->
@@ -32,6 +251,9 @@ private fun parseRrule(raw: String): JSONObject? {
             if (idx <= 0) null
             else seg.substring(0, idx).trim().uppercase() to seg.substring(idx + 1).trim().uppercase()
         }.toMap()
+    if (listOf("BYWEEKNO", "BYYEARDAY", "BYHOUR", "BYMINUTE", "BYSECOND").any { it in parts }) {
+        return null
+    }
     val freq =
         when (parts["FREQ"]) {
             "DAILY" -> "daily"
@@ -42,41 +264,80 @@ private fun parseRrule(raw: String): JSONObject? {
         }
     val interval = (parts["INTERVAL"]?.toIntOrNull() ?: 1).coerceIn(1, 365)
     val byWeekday = JSONArray()
-    parts["BYDAY"]?.split(',')?.forEach { token ->
-        val code = token.trim().takeLast(2)
-        if (code in setOf("MO", "TU", "WE", "TH", "FR", "SA", "SU")) byWeekday.put(code)
-    }
     val rule =
         JSONObject()
             .put("mode", "scheduled")
             .put("freq", freq)
             .put("interval", interval)
             .put("byWeekday", byWeekday)
-    parts["COUNT"]?.toIntOrNull()?.takeIf { it in 1..10_000 }?.let { rule.put("maxCount", it) }
-    parts["UNTIL"]?.take(8)?.let { u ->
-        runCatching { LocalDate.parse(u, DateTimeFormatter.BASIC_ISO_DATE).toString() }
-            .getOrNull()
-            ?.let { rule.put("endDate", it) }
+    var anchorOverride: Int? = null
+
+    when (freq) {
+        "weekly" -> {
+            parts["BYDAY"]?.let { rawDays ->
+                val seen = mutableSetOf<String>()
+                for (tok in rawDays.split(',')) {
+                    val (ord, wd) = parseOrdinalWeekday(tok) ?: return null
+                    if (ord != null) return null
+                    if (seen.add(wd)) byWeekday.put(wd)
+                }
+            }
+        }
+        "monthly" -> {
+            val bmd = parts["BYMONTHDAY"]
+            val byday = parts["BYDAY"]
+            if (bmd != null) {
+                val vals = bmd.split(',').map { it.trim() }
+                if (vals.size != 1) return null
+                val d = vals[0].toIntOrNull() ?: return null
+                when {
+                    d == -1 -> rule.put("monthlyMode", "last_day")
+                    d in 1..31 -> {
+                        rule.put("monthlyMode", "day_of_month")
+                        anchorOverride = d
+                    }
+                    else -> return null
+                }
+            } else if (byday != null) {
+                val vals = byday.split(',').map { it.trim() }
+                if (vals.size != 1) return null
+                val (ord, wd) = parseOrdinalWeekday(vals[0]) ?: return null
+                val setpos = parts["BYSETPOS"]?.toIntOrNull()?.takeIf { it != 0 && it in -5..5 }
+                val nth = ord ?: setpos ?: return null
+                rule.put("monthlyMode", "nth_weekday").put("nth", nth).put("weekday", wd)
+            }
+        }
     }
-    return rule
+
+    parts["COUNT"]?.toIntOrNull()?.takeIf { it in 1..10_000 }?.let { rule.put("maxCount", it) }
+    parts["UNTIL"]?.let { u ->
+        val dummy = ImportStats()
+        parseIcalDatetime(u, null, null, vtz, targetZone, dummy)?.let { (d, _) ->
+            rule.put("endDate", d.toString())
+        }
+    }
+    return rule to anchorOverride
 }
 
 private fun parseTriggerMinutes(raw: String): Int? {
-    val s = raw.trim().removePrefix("-P").takeIf { it != raw.trim() } ?: return null
+    val trimmed = raw.trim()
+    if (trimmed == "PT0S" || trimmed == "P0D" || trimmed == "-PT0S" || trimmed == "-P0D") return 0
+    val s = trimmed.removePrefix("-P").takeIf { it != trimmed } ?: return null
     val datePart = s.substringBefore('T', s)
     val timePart = if ('T' in s) s.substringAfter('T') else ""
-    var days = 0
-    var hours = 0
-    var mins = 0
+    var days = 0L
+    var hours = 0L
+    var mins = 0L
     var num = ""
     for (ch in datePart) {
         if (ch.isDigit()) num += ch
         else {
-            val v = num.toIntOrNull() ?: 0
+            val v = num.toLongOrNull() ?: return null
             num = ""
             when (ch) {
                 'D' -> days += v
                 'W' -> days += v * 7
+                else -> return null
             }
         }
     }
@@ -84,113 +345,250 @@ private fun parseTriggerMinutes(raw: String): Int? {
     for (ch in timePart) {
         if (ch.isDigit()) num += ch
         else {
-            val v = num.toIntOrNull() ?: 0
+            val v = num.toLongOrNull() ?: return null
             num = ""
             when (ch) {
                 'H' -> hours += v
                 'M' -> mins += v
+                'S' -> if (v >= 30) mins += 1
+                else -> return null
             }
         }
     }
     val total = days * 1440 + hours * 60 + mins
-    return total.takeIf { it in 0..5_256_000 }
+    return total.takeIf { it in 0..5_256_000 }?.toInt()
 }
 
-fun parseCalendar(source: String): Preview {
-    require(source.length <= 4_000_000)
-    val entries = mutableListOf<Candidate>()
-    var skipped = 0
-    var props: MutableMap<String, String>? = null
+private fun resolveSubtasks(
+    rawItems: List<Pair<Candidate, String?>>,
+    stats: ImportStats,
+): List<Candidate> {
+    val n = rawItems.size
+    val uidToIdx = rawItems.withIndex().associate { (i, pair) -> pair.first.uid to i }
+    val parentIdx = IntArray(n) { -1 }
+    for (i in 0 until n) {
+        val pu = rawItems[i].second ?: continue
+        val pi = uidToIdx[pu] ?: continue
+        if (pi != i) parentIdx[i] = pi
+    }
+    // Break any cycles so items never vanish.
+    for (i in 0 until n) {
+        var cur = parentIdx[i]
+        var steps = 0
+        while (cur >= 0) {
+            if (cur == i || steps > n) {
+                parentIdx[i] = -1
+                break
+            }
+            cur = parentIdx[cur]
+            steps++
+        }
+    }
+    val rootOf = IntArray(n)
+    val depth = IntArray(n)
+    for (i in 0 until n) {
+        var cur = i
+        var d = 0
+        while (parentIdx[cur] >= 0) {
+            cur = parentIdx[cur]
+            d++
+        }
+        rootOf[i] = cur
+        depth[i] = d
+    }
+    val order = (0 until n).sortedWith(compareBy({ depth[it] }, { it }))
+    val subArrays = arrayOfNulls<JSONArray>(n)
+    val attached = BooleanArray(n)
+    for (i in order) {
+        val pi = parentIdx[i]
+        if (pi < 0) continue
+        val root = rootOf[i]
+        val child = rawItems[i].first
+        val arr = subArrays[root] ?: JSONArray().also { subArrays[root] = it }
+        if (arr.length() >= MAX_SUBTASKS) continue
+        if (child.description.isNotEmpty() || child.day.isNotEmpty() || child.url.isNotEmpty()) {
+            stats.flattenedSubtaskNotes++
+        }
+        val sub =
+            JSONObject()
+                .put("id", stableTaskUuid(child.uid))
+                .put("title", child.title)
+                .put("done", child.done)
+        if (pi != root) sub.put("parent", stableTaskUuid(rawItems[pi].first.uid))
+        arr.put(sub)
+        attached[i] = true
+    }
+    return rawItems.mapIndexedNotNull { i, (cand, _) ->
+        if (attached[i]) null else cand.copy(subtasks = subArrays[i])
+    }
+}
+
+private fun stableTaskUuid(uid: String): String =
+    UUID.nameUUIDFromBytes("hina-sub:$uid".toByteArray()).toString()
+
+fun parseCalendar(source: String, targetZone: ZoneId = ZoneId.systemDefault()): Preview {
+    require(source.toByteArray().size <= MAX_CAL_BYTES)
+    val unfolded =
+        source.replace("\r\n", "\n").replace("\r", "\n").replace("\n ", "").replace("\n\t", "")
+    val vtz = parseVTimezones(unfolded)
+    val rawItems = mutableListOf<Pair<Candidate, String?>>()
+    val stats = ImportStats()
+    val seen = mutableSetOf<String>()
+    var props: MutableMap<String, PropVal>? = null
+    var parentUid: String? = null
     var alarm = false
-    var alarmOffset: Int? = null
-    val unfolded = source.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "")
+    var alarmAction = ""
+    var alarmTrigger: Pair<String, String?>? = null
+    val alarms = mutableListOf<Int>()
+
     for (line in unfolded.lineSequence()) {
-        when (line.trimEnd()) {
+        val trimmed = line.trimEnd()
+        when (trimmed) {
             "BEGIN:VTODO" -> {
                 props = mutableMapOf()
+                parentUid = null
                 alarm = false
-                alarmOffset = null
+                alarms.clear()
             }
-            "BEGIN:VALARM" -> alarm = true
-            "END:VALARM" -> alarm = false
-            "BEGIN:VEVENT" -> skipped++
+            "BEGIN:VALARM" ->
+                if (props != null) {
+                    alarm = true
+                    alarmAction = ""
+                    alarmTrigger = null
+                }
+            "END:VALARM" ->
+                if (props != null && alarm) {
+                    alarm = false
+                    val actionOk =
+                        alarmAction.isEmpty() ||
+                            alarmAction.equals("DISPLAY", ignoreCase = true) ||
+                            alarmAction.equals("AUDIO", ignoreCase = true)
+                    val trig = alarmTrigger
+                    alarmTrigger = null
+                    if (trig != null) {
+                        val isAbs = trig.second?.equals("DATE-TIME", ignoreCase = true) == true
+                        if (actionOk && !isAbs) {
+                            val mins = parseTriggerMinutes(trig.first)
+                            if (mins != null) {
+                                if (mins !in alarms && alarms.size < MAX_REMINDERS) alarms.add(mins)
+                            } else {
+                                stats.ignoredAlarms++
+                            }
+                        } else {
+                            stats.ignoredAlarms++
+                        }
+                    }
+                }
+            "BEGIN:VEVENT" -> if (props == null) stats.eventsSkipped++
             "END:VTODO" -> {
                 val p = props ?: continue
                 props = null
-                val date = p["DUE"] ?: p["DTSTART"]
-                val day =
-                    date?.let {
-                        runCatching {
-                                LocalDate.parse(it.take(8), DateTimeFormatter.BASIC_ISO_DATE)
-                                    .toString()
-                            }
-                            .getOrNull()
-                    }
-                val time =
-                    date?.takeIf { 'T' in it }?.substringAfter('T')?.take(4)?.let { hhmm ->
-                        if (hhmm.length == 4 && hhmm.all(Char::isDigit)) {
-                            val fmt = "${hhmm.substring(0, 2)}:${hhmm.substring(2, 4)}"
-                            if (runCatching { LocalTime.parse(fmt) }.isSuccess) fmt else ""
-                        } else ""
-                    }.orEmpty()
-                val repeatRaw = p["RRULE"].orEmpty()
-                val recurrence =
-                    if (repeatRaw.isEmpty()) null
-                    else parseRrule(repeatRaw)?.takeIf { day != null }
-                if (
-                    p["UID"].isNullOrBlank() ||
-                        p["SUMMARY"].isNullOrBlank() ||
-                        (date != null && day == null) ||
-                        (repeatRaw.isNotEmpty() && recurrence == null)
-                ) {
-                    skipped++
+                alarm = false
+                val key = p["UID"]?.value?.trim().orEmpty()
+                val title = p["SUMMARY"]?.value?.trim().orEmpty()
+                val status = p["STATUS"]?.value?.trim()?.uppercase().orEmpty()
+                if (status == "CANCELLED") {
+                    stats.cancelledSkipped++
+                    stats.skipped++
                     continue
                 }
+                if (key.isEmpty() || title.isEmpty() || title.toByteArray().size > 2000 || !seen.add(key)) {
+                    stats.skipped++
+                    continue
+                }
+                val dueProp = p["DUE"]
+                val startProp = p["DTSTART"]
+                val dueParsed =
+                    dueProp?.let {
+                        parseIcalDatetime(it.value, it.valueParam, it.tzidParam, vtz, targetZone, stats)
+                    }
+                val startParsed =
+                    startProp?.let {
+                        parseIcalDatetime(it.value, it.valueParam, it.tzidParam, vtz, targetZone, stats)
+                    }
+                if ((dueProp != null && dueParsed == null) || (startProp != null && startParsed == null)) {
+                    stats.skipped++
+                    continue
+                }
+                if (dueParsed != null && startParsed != null && dueParsed.first != startParsed.first) {
+                    stats.dtstartCollapsed++
+                }
+                val chosen = dueParsed ?: startParsed
+                val repeatRaw = p["RRULE"]?.value.orEmpty()
+                val recPair =
+                    if (repeatRaw.isEmpty()) null
+                    else {
+                        val parsed = parseRrule(repeatRaw, vtz, targetZone)
+                        if (parsed == null) {
+                            stats.unsupportedRrule++
+                            stats.skipped++
+                            continue
+                        }
+                        if (chosen == null) {
+                            stats.recurringNoDate++
+                            stats.skipped++
+                            continue
+                        }
+                        parsed
+                    }
                 val prio =
-                    when (p["PRIORITY"]?.toIntOrNull() ?: 0) {
+                    when (p["PRIORITY"]?.value?.toIntOrNull() ?: 0) {
                         in 1..3 -> 1
                         in 4..5 -> 2
                         in 6..8 -> 3
                         else -> 4
                     }
-                entries.add(
+                val sortedAlarms = alarms.sorted()
+                rawItems.add(
                     Candidate(
-                        uid = p.getValue("UID"),
-                        title = p.getValue("SUMMARY"),
-                        day = day.orEmpty(),
-                        time = time,
-                        description = p["DESCRIPTION"].orEmpty(),
-                        done = p["STATUS"] == "COMPLETED",
-                        daily = recurrence != null,
-                        url = p["URL"].orEmpty(),
-                        tags = p["CATEGORIES"].orEmpty(),
+                        uid = key,
+                        title = title,
+                        day = chosen?.first?.toString().orEmpty(),
+                        time = chosen?.second.orEmpty(),
+                        description = p["DESCRIPTION"]?.value.orEmpty(),
+                        done = status == "COMPLETED",
+                        daily = recPair != null,
+                        url = p["URL"]?.value.orEmpty(),
+                        tags = p["CATEGORIES"]?.value.orEmpty(),
                         priority = prio,
-                        offset = alarmOffset?.toString().orEmpty(),
-                        recurrence = recurrence,
-                    )
+                        offset = sortedAlarms.firstOrNull()?.toString().orEmpty(),
+                        reminders = sortedAlarms,
+                        anchorDay = if (recPair != null) recPair.second ?: chosen?.first?.dayOfMonth else null,
+                        recurrence = recPair?.first,
+                    ) to parentUid
                 )
-                require(entries.size <= 2000)
+                require(rawItems.size <= MAX_TASKS_PER_LIST)
             }
-            else ->
-                if (line.contains(':')) {
-                    val key = line.substringBefore(':').substringBefore(';').uppercase()
-                    val value =
-                        line
-                            .substringAfter(':')
-                            .replace("\\n", "\n")
-                            .replace("\\,", ",")
-                            .replace("\\;", ";")
-                    if (alarm) {
-                        if (key == "TRIGGER" && alarmOffset == null) {
-                            alarmOffset = parseTriggerMinutes(value)
-                        }
-                    } else {
-                        props?.put(key, value)
+            else -> {
+                val p = props ?: continue
+                val colon = trimmed.indexOf(':')
+                if (colon <= 0) continue
+                val keyRaw = trimmed.substring(0, colon)
+                val valueRaw = trimmed.substring(colon + 1)
+                val key = keyRaw.substringBefore(';').uppercase()
+                if (alarm) {
+                    if (key == "ACTION") alarmAction = valueRaw.trim()
+                    else if (key == "TRIGGER") alarmTrigger = valueRaw to parseParam(keyRaw, "VALUE")
+                } else if (key == "RELATED-TO") {
+                    val rel = parseParam(keyRaw, "RELTYPE")?.uppercase() ?: "PARENT"
+                    if (rel == "PARENT" && parentUid == null) {
+                        val pu = unescapeIcal(valueRaw.trim())
+                        if (pu.isNotEmpty()) parentUid = pu
                     }
+                } else {
+                    p[key] =
+                        PropVal(
+                            value = unescapeIcal(valueRaw),
+                            valueParam = parseParam(keyRaw, "VALUE"),
+                            tzidParam = parseParam(keyRaw, "TZID"),
+                        )
                 }
+            }
         }
     }
-    return Preview(entries.distinctBy { it.uid }, skipped)
+
+    val tasks = resolveSubtasks(rawItems, stats)
+    return Preview(tasks, stats.skipped, stats.warnings(), emptyList(), "ics")
 }
 
 fun importedId(profile: String, uid: String) =

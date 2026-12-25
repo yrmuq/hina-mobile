@@ -264,20 +264,18 @@ class Store(private val ctx: Context) {
             apiCall(s.getString("host"), "GET", "grants", null, s.getString("token"))
         }
 
-    suspend fun createGrant(kind: String, name: String): JSONObject =
+    suspend fun createGrant(kind: String, name: String, neverExpires: Boolean = false): JSONObject =
         network.withLock {
             val s = authorized()
-            post(
-                s.getString("host"),
-                "grants",
+            val payload =
                 JSONObject()
                     .put("kind", kind)
                     .put("name", name.ifBlank { kind })
                     .put("allProjects", true)
                     .put("write", true)
-                    .put("expiresInDays", 90),
-                s.getString("token"),
-            )
+            if (neverExpires) payload.put("neverExpires", true)
+            else payload.put("expiresInDays", 90)
+            post(s.getString("host"), "grants", payload, s.getString("token"))
         }
 
     suspend fun revokeGrant(id: String) =
@@ -390,19 +388,51 @@ class Store(private val ctx: Context) {
             s
         }
 
-    suspend fun importCalendar(profile: String, entries: List<Candidate>) =
+    fun countImportDuplicates(state: JSONObject, preview: Preview): Int {
+        val existingIds = state.rows("tasks").map { it.optString("id") }.toSet()
+        val existingUids =
+            state.rows("tasks").mapNotNull { it.optString("icsUid").takeIf(String::isNotEmpty) }.toMutableSet()
+        val profile = state.optString("id")
+        val items = if (preview.lists.isNotEmpty()) preview.lists.flatMap { it.tasks } else preview.tasks
+        var dups = 0
+        for (item in items) {
+            val detId = importedId(profile, item.uid)
+            if (detId in existingIds || !existingUids.add(item.uid)) dups++
+        }
+        return dups
+    }
+
+    suspend fun importCalendar(profile: String, preview: Preview) =
         serial.withLock {
             val s = current()
             check(profile == s["id"])
-            val exists = s.rows("tasks").map { it.getString("id") }.toSet()
-            val projects =
-                s.rows("projects").associate { it.getString("name") to it.getString("id") }
-            for (item in entries) {
+            val existsIds = s.rows("tasks").map { it.getString("id") }.toMutableSet()
+            val existsUids =
+                s.rows("tasks").mapNotNull { it.optString("icsUid").takeIf(String::isNotEmpty) }.toMutableSet()
+            val projectsByName =
+                s.rows("projects")
+                    .filter { !it.optBoolean("deleted") && it.optString("parent").isEmpty() }
+                    .associate { it.getString("name").trim().lowercase() to it.getString("id") }
+                    .toMutableMap()
+            val inboxId =
+                s.optJSONObject("preferences")?.optString("inboxProject")?.takeIf { it.isNotEmpty() }
+                    ?: projectsByName["inbox"].orEmpty()
+            val dateId =
+                s.optJSONObject("preferences")?.optString("dateProject")?.takeIf { it.isNotEmpty() }
+                    ?: projectsByName["date"].orEmpty()
+            val tasksArr = s.getJSONArray("tasks")
+            val pendingArr = s.getJSONArray("pending")
+            val projectsArr = s.getJSONArray("projects")
+            val createArr = s.getJSONArray("create")
+
+            fun appendTask(item: Candidate, targetProject: String) {
                 val id = importedId(profile, item.uid)
-                if (id in exists) continue
+                if (id in existsIds || !existsUids.add(item.uid)) return
+                existsIds.add(id)
                 val body =
                     JSONObject()
                         .put("id", id)
+                        .put("icsUid", item.uid)
                         .put("title", item.title)
                         .put("day", item.day)
                         .put("time", item.time)
@@ -413,10 +443,10 @@ class Store(private val ctx: Context) {
                         .put("tags", item.tags)
                         .put("priority", item.priority)
                         .put("offset", item.offset)
-                        .put(
-                            "project",
-                            projects.getValue(if (item.day.isEmpty()) "inbox" else "date"),
-                        )
+                        .put("project", targetProject)
+                if (item.reminders.isNotEmpty()) body.put("reminders", JSONArray(item.reminders))
+                if (item.anchorDay != null) body.put("anchorDay", item.anchorDay)
+                if (item.subtasks != null && item.subtasks.length() > 0) body.put("subtasks", item.subtasks)
                 if (item.recurrence != null) {
                     body.put("recurrence", item.recurrence)
                     body.put("repeat", item.recurrence.optString("freq"))
@@ -425,10 +455,41 @@ class Store(private val ctx: Context) {
                     item.title.toByteArray().size <= 2000 &&
                         body.toString().toByteArray().size < 60000
                 )
-                s.getJSONArray("tasks").put(body)
+                tasksArr.put(body)
                 if (profile != "local")
-                    s.getJSONArray("pending")
-                        .put(JSONObject().put("mutation", uuid()).put("body", body))
+                    pendingArr.put(JSONObject().put("mutation", uuid()).put("body", body))
+            }
+
+            if (preview.lists.isNotEmpty()) {
+                for (list in preview.lists) {
+                    if (list.tasks.isEmpty()) continue
+                    val rawName = list.name.trim()
+                    val norm = rawName.lowercase()
+                    val targetProject =
+                        if (norm.isEmpty() || norm == "inbox" || norm == "входящие" || norm == "date") {
+                            inboxId
+                        } else {
+                            projectsByName.getOrPut(norm) {
+                                val pid = uuid()
+                                val proj =
+                                    JSONObject()
+                                        .put("id", pid)
+                                        .put("name", rawName.take(200))
+                                        .put("icon", "")
+                                        .put("color", normalizeDavColor(list.color))
+                                        .put("sortOrder", String.format("n%06d", projectsArr.length()))
+                                projectsArr.put(proj)
+                                if (profile != "local") createArr.put(proj)
+                                pid
+                            }
+                        }
+                    list.tasks.forEach { appendTask(it, targetProject) }
+                }
+            } else {
+                preview.tasks.forEach { item ->
+                    val target = if (item.day.isEmpty()) inboxId else dateId
+                    appendTask(item, target)
+                }
             }
             save(profile, s)
             HinaWidgetProvider.refreshAll(ctx)
@@ -612,7 +673,22 @@ class Store(private val ctx: Context) {
             local()
         }
 
-    suspend fun sync(): JSONObject =
+    suspend fun sync(): JSONObject {
+        var latest = syncOneBatch()
+        while (latest.optString("id") != "local") {
+            val remPending = latest.rows("pending").size
+            val remCreate = latest.rows("create").size
+            if (remPending == 0 && remCreate == 0) break
+            val next = syncOneBatch()
+            val nextPending = next.rows("pending").size
+            val nextCreate = next.rows("create").size
+            latest = next
+            if (nextPending >= remPending && nextCreate >= remCreate) break
+        }
+        return latest
+    }
+
+    private suspend fun syncOneBatch(): JSONObject =
         network.withLock {
             val original = authorized()
             val profile = original.getString("id")
