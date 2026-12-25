@@ -13,6 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -36,8 +37,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextDecoration
@@ -180,6 +183,15 @@ private val allTokenPerms =
         "comments:write",
         "attachments:write",
         "webhooks:manage",
+    )
+private val allWebhookEvents =
+    listOf(
+        "task.created",
+        "task.updated",
+        "task.completed",
+        "task.deleted",
+        "task.restored",
+        "comment.added",
     )
 private val monthShortEn = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 private val monthShortRu = listOf("Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек")
@@ -1567,7 +1579,11 @@ private fun Planner(
                             save = {
                                 shareTargetWarning = false
                                 val orig = tasks.firstOrNull { x -> x.optString("id") == it.optString("id") }
-                                if (orig != null && orig.optBoolean("deleted") != it.optBoolean("deleted")) {
+                                if (
+                                    orig != null &&
+                                        (orig.optBoolean("deleted") != it.optBoolean("deleted") ||
+                                            orig.optString("project") != it.optString("project"))
+                                ) {
                                     lastUndo = Triple(orig.optString("title"), orig.copyJson(), false)
                                 }
                                 save(it)
@@ -1765,6 +1781,49 @@ private fun Planner(
                                         }
                                         if (sortMode == "manual" && view != "trash" && query.isBlank()) {
                                             val curIdx = selected.indexOfFirst { it.optString("id") == tidStr }
+                                            val latestSelected = rememberUpdatedState(selected)
+                                            val latestIdx = rememberUpdatedState(curIdx)
+                                            val stepPx = with(LocalDensity.current) { 56.dp.toPx() }
+                                            var dragAcc by remember(tidStr) { mutableStateOf(0f) }
+                                            Text(
+                                                "≡",
+                                                fontSize = 18.sp,
+                                                color = MaterialTheme.colorScheme.outline,
+                                                modifier =
+                                                    Modifier.padding(horizontal = 4.dp)
+                                                        .pointerInput(tidStr) {
+                                                            detectVerticalDragGestures(
+                                                                onDragEnd = { dragAcc = 0f },
+                                                                onDragCancel = { dragAcc = 0f },
+                                                            ) { _, dragAmount ->
+                                                                dragAcc += dragAmount
+                                                                val dir =
+                                                                    when {
+                                                                        dragAcc >= stepPx -> 1
+                                                                        dragAcc <= -stepPx -> -1
+                                                                        else -> 0
+                                                                    }
+                                                                if (dir != 0) {
+                                                                    dragAcc = 0f
+                                                                    val listNow = latestSelected.value
+                                                                    val from = latestIdx.value
+                                                                    val to = from + dir
+                                                                    if (from in listNow.indices && to in listNow.indices) {
+                                                                        val mutable = listNow.toMutableList()
+                                                                        val moved = mutable.removeAt(from)
+                                                                        mutable.add(to, moved)
+                                                                        runEdit(false) {
+                                                                            var out = state
+                                                                            mutable.forEachIndexed { idx, row ->
+                                                                                out = store.edit(profile, row.copyJson().put("sortOrder", String.format("%06d", idx)))
+                                                                            }
+                                                                            out
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                            )
                                             if (curIdx > 0) {
                                                 IconButton(
                                                     onClick = {
@@ -1921,6 +1980,16 @@ private fun SettingsScreen(
     var webhooks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var whName by remember { mutableStateOf("") }
     var whUrl by remember { mutableStateOf("https://") }
+    var whAllProjects by remember { mutableStateOf(true) }
+    val whProjectIds = remember { mutableStateMapOf<String, Boolean>() }
+    val whEvents =
+        remember {
+            mutableStateMapOf<String, Boolean>().apply {
+                allWebhookEvents.forEach { ev -> put(ev, true) }
+            }
+        }
+    val pushStatus = prefs.getString("push_status", "").orEmpty()
+    val protocolWarning = prefs.getBoolean("protocol_warning", false)
     var defRemTime by remember {
         mutableStateOf(state.optJSONObject("preferences")?.optString("defaultReminderTime", "09:00")?.ifBlank { "09:00" } ?: "09:00")
     }
@@ -2010,12 +2079,22 @@ private fun SettingsScreen(
                 )
             }
         }
-        if (lastSyncAt.isNotEmpty()) {
-            Text(
-                text("Last sync|Последняя синхронизация") + ": ${lastSyncAt.take(19).replace('T', ' ')} UTC",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.outline,
-            )
+        if (lastSyncAt.isNotEmpty() || pushStatus.isNotEmpty() || protocolWarning) {
+            if (protocolWarning) {
+                Text(
+                    text("Server uses a newer sync protocol. Update Hina.|Сервер использует более новый протокол. Обнови Hina."),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            val statusTxt =
+                listOfNotNull(
+                    if (lastSyncAt.isNotEmpty()) text("Last sync|Последняя синхронизация") + ": ${lastSyncAt.take(19).replace('T', ' ')} UTC" else null,
+                    if (pushStatus.isNotEmpty()) text("Push status|Статус доставки") + ": $pushStatus" else null,
+                ).joinToString(" · ")
+            if (statusTxt.isNotEmpty()) {
+                Text(statusTxt, fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+            }
         }
 
         HorizontalDivider()
@@ -2208,17 +2287,61 @@ private fun SettingsScreen(
 
             HorizontalDivider()
             Text(text("Outgoing webhooks|Исходящие вебхуки"), fontWeight = FontWeight.Bold)
+            Strip {
+                FilterChip(
+                    selected = whAllProjects,
+                    onClick = { whAllProjects = !whAllProjects },
+                    label = { Text(text("All projects|Все проекты")) },
+                )
+                if (!whAllProjects) {
+                    state.rows("projects")
+                        .filter { !it.optBoolean("deleted") && it.optString("parent").isBlank() }
+                        .forEach { p ->
+                            val pid = p.getString("id")
+                            val sel = whProjectIds[pid] == true
+                            FilterChip(
+                                selected = sel,
+                                onClick = { whProjectIds[pid] = !sel },
+                                label = { Text(p.optString("name")) },
+                            )
+                        }
+                }
+            }
+            Text(text("Events|События"), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+            Strip {
+                allWebhookEvents.forEach { ev ->
+                    val on = whEvents[ev] == true
+                    FilterChip(
+                        selected = on,
+                        onClick = { whEvents[ev] = !on },
+                        label = { Text(ev, fontSize = 11.sp) },
+                    )
+                }
+            }
             Field("Webhook name|Название вебхука", whName) { whName = it }
             Field("Webhook HTTPS URL|HTTPS-адрес вебхука", whUrl) { whUrl = it }
             Button(
                 onClick = {
+                    val selProjs = whProjectIds.filterValues { it }.keys.toList()
+                    val selEvents = whEvents.filterValues { it }.keys.toList()
                     if (whName.isBlank() || whUrl.isBlank()) {
                         onError(text("Name and URL required|Нужны название и адрес"))
                         return@Button
                     }
+                    if (!whAllProjects && selProjs.isEmpty()) {
+                        onError(text("Select at least one project|Выбери хотя бы один проект"))
+                        return@Button
+                    }
+                    if (selEvents.isEmpty()) {
+                        onError(text("Select at least one event|Выбери хотя бы одно событие"))
+                        return@Button
+                    }
                     scope.launch {
                         try {
-                            val res = withContext(Dispatchers.IO) { store.createWebhook(whName, whUrl) }
+                            val res =
+                                withContext(Dispatchers.IO) {
+                                    store.createWebhook(whName, whUrl, whAllProjects, selProjs, selEvents)
+                                }
                             onInfo("Webhook secret: " + res.optString("secret"), true)
                             whName = ""
                             webhooks = withContext(Dispatchers.IO) { store.listWebhooks().rows("webhooks") }
@@ -2623,8 +2746,9 @@ private fun EditTask(
             }
         }
 
-        // Parent link / reparent selector
+        // Parent link / searchable reparent selector
         val parentTaskId = b.optString("parent")
+        var reparentQuery by remember(b.optString("id")) { mutableStateOf("") }
         val myDescs = remember(b.optString("id"), state) { descendantIds(state, b.optString("id")) }
         val reparentCandidates =
             state.rows("tasks")
@@ -2633,9 +2757,10 @@ private fun EditTask(
                     !it.optBoolean("deleted") &&
                         it.optString("project") == b.optString("project") &&
                         cid != b.optString("id") &&
-                        cid !in myDescs
+                        cid !in myDescs &&
+                        (reparentQuery.isBlank() || it.optString("title").contains(reparentQuery, ignoreCase = true))
                 }
-                .take(12)
+                .take(30)
         if (parentTaskId.isNotEmpty()) {
             state.rows("tasks").firstOrNull { it.optString("id") == parentTaskId }?.let { par ->
                 TextButton(onClick = { onOpenTask(par) }) {
@@ -2643,8 +2768,9 @@ private fun EditTask(
                 }
             }
         }
-        if (reparentCandidates.isNotEmpty() || parentTaskId.isNotEmpty()) {
+        if (reparentCandidates.isNotEmpty() || parentTaskId.isNotEmpty() || reparentQuery.isNotBlank()) {
             Text(text("Parent task|Родительская задача"), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+            Field("Search parent|Поиск родителя", reparentQuery) { reparentQuery = it }
             Strip {
                 FilterChip(
                     selected = parentTaskId.isEmpty(),

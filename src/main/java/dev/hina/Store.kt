@@ -369,26 +369,32 @@ class Store(private val ctx: Context) {
             apiCall(s.getString("host"), "GET", "webhooks", null, s.getString("token"))
         }
 
-    suspend fun createWebhook(name: String, url: String): JSONObject =
+    suspend fun createWebhook(
+        name: String,
+        url: String,
+        allProjects: Boolean = true,
+        projectIds: List<String> = emptyList(),
+        events: List<String> =
+            listOf(
+                "task.created",
+                "task.updated",
+                "task.completed",
+                "task.deleted",
+                "task.restored",
+                "comment.added",
+            ),
+    ): JSONObject =
         network.withLock {
             val s = authorized()
-            val events =
-                JSONArray(
-                    listOf(
-                        "task.created",
-                        "task.updated",
-                        "task.completed",
-                        "task.deleted",
-                        "task.restored",
-                        "comment.added",
-                    )
-                )
             val body =
                 JSONObject()
                     .put("name", name.trim())
                     .put("url", url.trim())
-                    .put("allProjects", true)
-                    .put("events", events)
+                    .put("allProjects", allProjects)
+                    .put("events", JSONArray(events))
+            if (!allProjects && projectIds.isNotEmpty()) {
+                body.put("projectIds", JSONArray(projectIds))
+            }
             post(s.getString("host"), "webhooks", body, s.getString("token"))
         }
 
@@ -440,8 +446,20 @@ class Store(private val ctx: Context) {
         }
     }
 
-    suspend fun restoreProject(projectId: String): JSONObject =
-        serial.withLock {
+    suspend fun restoreProject(projectId: String): JSONObject {
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") != "local") {
+                apiCall(
+                    s.getString("host"),
+                    "POST",
+                    "projects/$projectId/restore",
+                    JSONObject(),
+                    s.getString("token"),
+                )
+            }
+        }
+        return serial.withLock {
             val cur = current()
             val projs =
                 cur.rows("projects").map { p ->
@@ -451,6 +469,7 @@ class Store(private val ctx: Context) {
             save(cur.getString("id"), cur)
             cur
         }
+    }
 
     suspend fun localTaskCount(): Int =
         serial.withLock {
@@ -1117,9 +1136,11 @@ class Store(private val ctx: Context) {
                 val events = reply.rows("events")
                 s.put("last", maxOf(last, events.maxOfOrNull { it.getLong("id") } ?: 0L))
                 save(profile, s)
+                val protoVer = reply.optInt("protocolVersion", 2)
                 ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
                     .edit()
                     .putString("last_sync_at", java.time.Instant.now().toString())
+                    .putBoolean("protocol_warning", protoVer > 2)
                     .apply()
                 HinaWidgetProvider.refreshAll(ctx)
                 val defaultTime =

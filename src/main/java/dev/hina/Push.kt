@@ -37,6 +37,13 @@ object PushManager {
             .enqueueUniqueWork("hina-push-sync", ExistingWorkPolicy.REPLACE, req)
     }
 
+    fun setStatus(ctx: Context, status: String) {
+        ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString("push_status", status)
+            .apply()
+    }
+
     fun applyTransport(ctx: Context, mode: String) {
         val prefs = ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
         prefs.edit().putString("push_mode", mode).apply()
@@ -46,34 +53,50 @@ object PushManager {
                 runCatching { UnifiedPush.unregister(ctx) }
                 scope.launch { runCatching { Store(ctx).registerPush("off", null) } }
                 runCatching { ctx.startForegroundService(directIntent) }
+                    .onSuccess { setStatus(ctx, "active") }
+                    .onFailure { setStatus(ctx, "error") }
             }
             "unifiedpush" -> {
                 ctx.stopService(directIntent)
                 val distributors = UnifiedPush.getDistributors(ctx)
                 if (distributors.isNotEmpty()) {
+                    setStatus(ctx, "registering")
                     UnifiedPush.saveDistributor(ctx, distributors.first())
                     UnifiedPush.register(ctx)
+                } else {
+                    setStatus(ctx, "no_distributor")
                 }
             }
             "fcm" -> {
                 ctx.stopService(directIntent)
                 runCatching { UnifiedPush.unregister(ctx) }
+                setStatus(ctx, "registering")
                 scope.launch {
                     runCatching {
                         val store = Store(ctx)
                         val cfg = store.fetchPushConfig()
-                        val fb = cfg.optJSONObject("firebase") ?: return@runCatching
-                        initFirebase(ctx, fb)
-                        FirebaseMessaging.getInstance().token.addOnSuccessListener { tok ->
-                            scope.launch { runCatching { store.registerPush("fcm", tok) } }
+                        val fb = cfg.optJSONObject("firebase") ?: run {
+                            setStatus(ctx, "not_configured")
+                            return@runCatching
                         }
-                    }
+                        initFirebase(ctx, fb)
+                        FirebaseMessaging.getInstance().token
+                            .addOnSuccessListener { tok ->
+                                scope.launch {
+                                    runCatching { store.registerPush("fcm", tok) }
+                                        .onSuccess { setStatus(ctx, "ok") }
+                                        .onFailure { setStatus(ctx, "error") }
+                                }
+                            }
+                            .addOnFailureListener { setStatus(ctx, "error") }
+                    }.onFailure { setStatus(ctx, "error") }
                 }
             }
             else -> {
                 ctx.stopService(directIntent)
                 runCatching { UnifiedPush.unregister(ctx) }
                 scope.launch { runCatching { Store(ctx).registerPush("off", null) } }
+                setStatus(ctx, "periodic")
             }
         }
     }
@@ -111,20 +134,24 @@ class HinaUnifiedPushReceiver : MessagingReceiver() {
     override fun onNewEndpoint(context: Context, endpoint: PushEndpoint, instance: String) {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { Store(context.applicationContext).registerPush("ntfy", endpoint.url) }
+                .onSuccess { PushManager.setStatus(context.applicationContext, "ok") }
+                .onFailure { PushManager.setStatus(context.applicationContext, "error") }
         }
     }
 
     override fun onMessage(context: Context, message: PushMessage, instance: String) {
+        PushManager.setStatus(context.applicationContext, "ok")
         PushManager.triggerImmediateSync(context.applicationContext)
     }
 
     override fun onUnregistered(context: Context, instance: String) {
+        PushManager.setStatus(context.applicationContext, "unregistered")
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { Store(context.applicationContext).registerPush("off", null) }
         }
     }
 
     override fun onRegistrationFailed(context: Context, reason: FailedReason, instance: String) {
-        // Periodic WorkManager sync remains active as fallback.
+        PushManager.setStatus(context.applicationContext, "error")
     }
 }
