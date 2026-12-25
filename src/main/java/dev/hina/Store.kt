@@ -494,12 +494,14 @@ class Store(private val ctx: Context) {
         }
 
     suspend fun purgeTrash(): JSONObject {
-        network.withLock {
-            val s = authorized()
-            if (s.getString("id") != "local") {
-                apiCall(s.getString("host"), "POST", "trash/purge", JSONObject(), s.getString("token"))
+        val s =
+            network.withLock {
+                val authState = authorized()
+                if (authState.getString("id") != "local") {
+                    apiCall(authState.getString("host"), "POST", "trash/purge", JSONObject(), authState.getString("token"))
+                }
+                authState
             }
-        }
         return serial.withLock {
             val cur = current()
             if (cur.getString("id") != s.getString("id")) return@withLock cur
@@ -510,8 +512,11 @@ class Store(private val ctx: Context) {
                     .toSet()
             val liveTasks = cur.rows("tasks").filterNot { it.optString("id") in toDrop }
             val liveProjs = cur.rows("projects").filterNot { it.optBoolean("deleted") }
+            val livePending =
+                cur.rows("pending").filterNot { it.optJSONObject("body")?.optString("id") in toDrop }
             cur.put("tasks", JSONArray(liveTasks))
             cur.put("projects", JSONArray(liveProjs))
+            cur.put("pending", JSONArray(livePending))
             save(cur.getString("id"), cur)
             HinaWidgetProvider.refreshAll(ctx)
             cur
@@ -595,7 +600,7 @@ class Store(private val ctx: Context) {
             val acctProjs = acct.rows("projects")
             fun findBound(s: JSONObject, name: String): String {
                 val prefKey = if (name == "inbox") "inboxProject" else "dateProject"
-                val bp = s.optJSONObject("preferences")?.optString(prefKey).orEmpty()
+                val bp = s.optJSONObject("preferences")?.optNonNullString(prefKey).orEmpty()
                 if (bp.isNotEmpty() && s.rows("projects").any { it.optString("id") == bp }) return bp
                 return s.rows("projects").firstOrNull { it.optString("name") == name }?.optString("id").orEmpty()
             }
@@ -692,8 +697,8 @@ class Store(private val ctx: Context) {
                                 runCatching {
                                     val lid = UUID.fromString(im.getString("local")).toString()
                                     val f = java.io.File(ctx.filesDir, "pictures/$lid")
-                                    val bytes = f.readBytes()
-                                    if (bytes.size <= 8 * 1024 * 1024) {
+                                    if (f.isFile && f.length() in 1..(8L * 1024 * 1024)) {
+                                        val bytes = f.readBytes()
                                         val newId = uuid()
                                         val file = java.io.File(ctx.filesDir, "pictures").apply { mkdirs() }.resolve(newId)
                                         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
