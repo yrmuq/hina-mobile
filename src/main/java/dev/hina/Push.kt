@@ -34,7 +34,7 @@ object PushManager {
                 )
                 .build()
         WorkManager.getInstance(ctx)
-            .enqueueUniqueWork("hina-push-sync", ExistingWorkPolicy.REPLACE, req)
+            .enqueueUniqueWork("hina-push-sync", ExistingWorkPolicy.KEEP, req)
     }
 
     fun setStatus(ctx: Context, status: String) {
@@ -53,7 +53,6 @@ object PushManager {
                 runCatching { UnifiedPush.unregister(ctx) }
                 scope.launch { runCatching { Store(ctx).registerPush("off", null) } }
                 runCatching { ctx.startForegroundService(directIntent) }
-                    .onSuccess { setStatus(ctx, "active") }
                     .onFailure { setStatus(ctx, "error") }
             }
             "unifiedpush" -> {
@@ -102,14 +101,19 @@ object PushManager {
     }
 
     private fun initFirebase(ctx: Context, fb: JSONObject) {
-        if (FirebaseApp.getApps(ctx).isNotEmpty()) return
+        val projectId = fb.getString("project")
+        val existing = FirebaseApp.getApps(ctx).firstOrNull()
+        if (existing != null && existing.options.projectId == projectId) return
         val options =
             FirebaseOptions.Builder()
-                .setProjectId(fb.getString("project"))
+                .setProjectId(projectId)
                 .setApplicationId(fb.getString("appId"))
                 .setGcmSenderId(fb.getString("sender"))
                 .setApiKey(fb.getString("apiKey"))
                 .build()
+        if (existing != null) {
+            runCatching { existing.delete() }
+        }
         FirebaseApp.initializeApp(ctx, options)
     }
 }
@@ -132,10 +136,16 @@ class HinaFirebaseService : FirebaseMessagingService() {
 
 class HinaUnifiedPushReceiver : MessagingReceiver() {
     override fun onNewEndpoint(context: Context, endpoint: PushEndpoint, instance: String) {
+        val appCtx = context.applicationContext
+        val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            runCatching { Store(context.applicationContext).registerPush("ntfy", endpoint.url) }
-                .onSuccess { PushManager.setStatus(context.applicationContext, "ok") }
-                .onFailure { PushManager.setStatus(context.applicationContext, "error") }
+            try {
+                runCatching { Store(appCtx).registerPush("ntfy", endpoint.url) }
+                    .onSuccess { PushManager.setStatus(appCtx, "ok") }
+                    .onFailure { PushManager.setStatus(appCtx, "error") }
+            } finally {
+                pending.finish()
+            }
         }
     }
 
@@ -145,9 +155,15 @@ class HinaUnifiedPushReceiver : MessagingReceiver() {
     }
 
     override fun onUnregistered(context: Context, instance: String) {
-        PushManager.setStatus(context.applicationContext, "unregistered")
+        val appCtx = context.applicationContext
+        PushManager.setStatus(appCtx, "unregistered")
+        val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            runCatching { Store(context.applicationContext).registerPush("off", null) }
+            try {
+                runCatching { Store(appCtx).registerPush("off", null) }
+            } finally {
+                pending.finish()
+            }
         }
     }
 

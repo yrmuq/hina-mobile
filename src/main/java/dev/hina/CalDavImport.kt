@@ -51,21 +51,21 @@ private fun xmlUnescape(raw: String): String {
             val semi = raw.indexOf(';', i + 1)
             if (semi > i) {
                 val ent = raw.substring(i + 1, semi)
-                val ch =
+                val repl =
                     when {
-                        ent == "amp" -> '&'
-                        ent == "lt" -> '<'
-                        ent == "gt" -> '>'
-                        ent == "quot" -> '"'
-                        ent == "apos" -> '\''
+                        ent == "amp" -> "&"
+                        ent == "lt" -> "<"
+                        ent == "gt" -> ">"
+                        ent == "quot" -> "\""
+                        ent == "apos" -> "'"
                         ent.startsWith("#x", ignoreCase = true) ->
-                            ent.drop(2).toIntOrNull(16)?.takeIf { Character.isValidCodePoint(it) }?.toChar()
+                            ent.drop(2).toIntOrNull(16)?.takeIf { Character.isValidCodePoint(it) }?.let { String(Character.toChars(it)) }
                         ent.startsWith('#') ->
-                            ent.drop(1).toIntOrNull()?.takeIf { Character.isValidCodePoint(it) }?.toChar()
+                            ent.drop(1).toIntOrNull()?.takeIf { Character.isValidCodePoint(it) }?.let { String(Character.toChars(it)) }
                         else -> null
                     }
-                if (ch != null) {
-                    sb.append(ch)
+                if (repl != null) {
+                    sb.append(repl)
                     i = semi + 1
                     continue
                 }
@@ -243,20 +243,33 @@ internal fun parseDavCollections(xml: String): List<DavCollection> =
         val href =
             xmlExtractTexts(resp, "href").map { it.trim() }.firstOrNull { it.isNotEmpty() }
                 ?: return@mapNotNull null
-        val statuses = xmlExtractTexts(resp, "status")
-        if (statuses.isNotEmpty() && statuses.none { " 200 " in it || it.endsWith(" 200") }) {
-            return@mapNotNull null
-        }
-        val rt = xmlSplitBlocks(resp, "resourcetype").firstOrNull().orEmpty()
+        val propstats = xmlSplitBlocks(resp, "propstat")
+        val okXml =
+            if (propstats.isNotEmpty()) {
+                val ok =
+                    propstats.filter { ps ->
+                        val st = xmlExtractTexts(ps, "status")
+                        st.any { " 200 " in it || it.endsWith(" 200") }
+                    }
+                if (ok.isEmpty()) return@mapNotNull null
+                ok.joinToString("\n")
+            } else {
+                val statuses = xmlExtractTexts(resp, "status")
+                if (statuses.isNotEmpty() && statuses.none { " 200 " in it || it.endsWith(" 200") }) {
+                    return@mapNotNull null
+                }
+                resp
+            }
+        val rt = xmlSplitBlocks(okXml, "resourcetype").firstOrNull().orEmpty()
         val isCal = xmlHasTag(rt, "calendar")
         val isSched = xmlHasTag(rt, "schedule-inbox") || xmlHasTag(rt, "schedule-outbox")
-        val name = xmlExtractTexts(resp, "displayname").map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+        val name = xmlExtractTexts(okXml, "displayname").map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
         val color =
-            xmlExtractTexts(resp, "calendar-color")
+            xmlExtractTexts(okXml, "calendar-color")
                 .map { normalizeDavColor(it) }
                 .firstOrNull { it.isNotEmpty() }
                 .orEmpty()
-        val ccs = xmlSplitBlocks(resp, "supported-calendar-component-set").firstOrNull()
+        val ccs = xmlSplitBlocks(okXml, "supported-calendar-component-set").firstOrNull()
         val hasCcs = ccs != null
         val vtodo = ccs != null && xmlHasVtodoComp(ccs)
         if (isCal && !isSched && (!hasCcs || vtodo)) {
@@ -306,6 +319,7 @@ private fun readChunkedBody(inp: InputStream): ByteArray {
         val sizeLine = readLineAscii(inp) ?: break
         val size = sizeLine.substringBefore(';').trim().toIntOrNull(16)
             ?: throw IllegalStateException("HINA-MOB08 Malformed chunked response")
+        if (size < 0) throw IllegalStateException("HINA-MOB08 Malformed chunked response")
         if (size == 0) break
         var rem = size
         while (rem > 0) {
@@ -340,22 +354,27 @@ private fun davRequest(
         val bodyBytes = body?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
 
         val rawSocket = Socket()
-        rawSocket.connect(InetSocketAddress(host, port), 20_000)
-        rawSocket.soTimeout = 25_000
         val socket: Socket =
-            if (isHttps) {
-                val ssl =
-                    (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(
-                        rawSocket,
-                        host,
-                        port,
-                        true,
-                    ) as SSLSocket
-                ssl.sslParameters = ssl.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
-                ssl.startHandshake()
-                ssl
-            } else {
-                rawSocket
+            try {
+                rawSocket.connect(InetSocketAddress(host, port), 20_000)
+                rawSocket.soTimeout = 25_000
+                if (isHttps) {
+                    val ssl =
+                        (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(
+                            rawSocket,
+                            host,
+                            port,
+                            true,
+                        ) as SSLSocket
+                    ssl.sslParameters = ssl.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                    ssl.startHandshake()
+                    ssl
+                } else {
+                    rawSocket
+                }
+            } catch (e: Throwable) {
+                runCatching { rawSocket.close() }
+                throw e
             }
 
         socket.use { sock ->
@@ -412,7 +431,7 @@ private fun davRequest(
                     headers["content-length"] != null -> {
                         val cl = headers["content-length"]!!.toIntOrNull()
                             ?: throw IllegalStateException("HINA-MOB08 Invalid Content-Length")
-                        if (cl > MAX_DAV_BYTES) {
+                        if (cl < 0 || cl > MAX_DAV_BYTES) {
                             throw IllegalStateException("HINA-MOB08 CalDAV response exceeds 32 MB limit")
                         }
                         val buf = ByteArray(cl)

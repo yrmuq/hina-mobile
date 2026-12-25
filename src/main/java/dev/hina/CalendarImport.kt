@@ -215,18 +215,18 @@ private fun parseIcalDatetime(
     if (isUtc) {
         val local = Instant.from(naive.atOffset(ZoneOffset.UTC)).atZone(targetZone)
         stats.tzConverted++
-        return local.toLocalDate() to String.format("%02d:%02d", local.hour, local.minute)
+        return local.toLocalDate() to String.format(java.util.Locale.ROOT, "%02d:%02d", local.hour, local.minute)
     }
     if (!tzidParam.isNullOrBlank()) {
         val srcZone = resolveZone(tzidParam, vtz)
         if (srcZone != null) {
             val local = naive.atZone(srcZone).withZoneSameInstant(targetZone)
             if (local.toLocalDateTime() != naive) stats.tzConverted++
-            return local.toLocalDate() to String.format("%02d:%02d", local.hour, local.minute)
+            return local.toLocalDate() to String.format(java.util.Locale.ROOT, "%02d:%02d", local.hour, local.minute)
         }
         stats.unknownTzids.add(tzidParam)
     }
-    return date to String.format("%02d:%02d", h, m)
+    return date to String.format(java.util.Locale.ROOT, "%02d:%02d", h, m)
 }
 
 private fun parseOrdinalWeekday(token: String): Pair<Int?, String>? {
@@ -319,14 +319,20 @@ private fun parseRrule(
                 }
             }
             parts["BYDAY"]?.let { rawByday ->
+                val bydayTokens = rawByday.split(',')
                 val setposList =
-                    parts["BYSETPOS"]
-                        ?.split(',')
-                        ?.mapNotNull { it.trim().toIntOrNull() }
-                        ?.filter { it != 0 && it in -5..5 }
-                        .orEmpty()
+                    parts["BYSETPOS"]?.let { rawSp ->
+                        val parsed = mutableListOf<Int>()
+                        for (tok in rawSp.split(',')) {
+                            val sp = tok.trim().toIntOrNull() ?: return null
+                            if (sp == 0 || sp !in -5..5) return null
+                            parsed.add(sp)
+                        }
+                        if (parsed.isEmpty() || bydayTokens.size != 1) return null
+                        parsed
+                    }.orEmpty()
                 val wds = mutableListOf<Pair<Int, String>>()
-                for (tok in rawByday.split(',')) {
+                for (tok in bydayTokens) {
                     val (ord, wd) = parseOrdinalWeekday(tok) ?: return null
                     if (ord != null) {
                         if (ord to wd !in wds) wds.add(ord to wd)
@@ -337,6 +343,7 @@ private fun parseRrule(
                     } else {
                         return null
                     }
+                    if (wds.size > 35) return null
                 }
                 if (wds.isEmpty()) return null
                 if (freq == "monthly" && wds.size == 1 && "BYMONTHDAY" !in parts) {
@@ -350,7 +357,11 @@ private fun parseRrule(
         }
     }
 
-    parts["COUNT"]?.toIntOrNull()?.takeIf { it in 1..10_000 }?.let { rule.put("maxCount", it) }
+    parts["COUNT"]?.let { rawCount ->
+        val c = rawCount.toIntOrNull() ?: return null
+        if (c !in 1..10_000) return null
+        rule.put("maxCount", c)
+    }
     parts["UNTIL"]?.let { u ->
         val dummy = ImportStats()
         parseIcalDatetime(u, null, null, vtz, targetZone, dummy)?.let { (d, _) ->
@@ -596,6 +607,7 @@ internal fun parseCalendarRaw(
                 }
                 val dueProp = p["DUE"]
                 val startProp = p["DTSTART"]
+                val tzConvBefore = stats.tzConverted
                 val dueParsed =
                     dueProp?.let {
                         parseIcalDatetime(it.value, it.valueParam, it.tzidParam, vtz, targetZone, stats)
@@ -640,9 +652,10 @@ internal fun parseCalendarRaw(
                 val rawZone = (dueProp ?: startProp)?.tzidParam?.trim().orEmpty()
                 val validZone =
                     if (
-                        rawZone.isNotEmpty() &&
+                        stats.tzConverted == tzConvBefore &&
+                            rawZone.isNotEmpty() &&
                             rawZone.length <= 64 &&
-                            rawZone.all { it.isLetterOrDigit() || it in charArrayOf('/', '_', '+', '-') }
+                            rawZone.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in charArrayOf('/', '_', '+', '-') }
                     ) rawZone else ""
                 val completedAtStr =
                     if (status == "COMPLETED") {

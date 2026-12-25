@@ -29,8 +29,9 @@ class HinaWidgetProvider : AppWidgetProvider() {
                         .rows("tasks")
                         .filter { t ->
                             !t.optBoolean("deleted") &&
+                                !hasDeletedAncestor(state, t) &&
                                 !t.optBoolean("done") &&
-                                t.optString("day").let { it.isNotEmpty() && it <= today }
+                                t.optNonNullString("day").let { it.isNotEmpty() && it <= today }
                         }
                         .sortedWith(compareBy({ it.optString("day") }, { it.optInt("priority", 4) }))
                 val summary =

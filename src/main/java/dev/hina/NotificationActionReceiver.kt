@@ -21,8 +21,13 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 val state = store.load()
                 val profile = state.optString("id")
                 val task = state.rows("tasks").firstOrNull { it.optString("id") == taskId }
-                if (task != null && !task.optBoolean("done")) {
-                    store.edit(profile, task.copyJson().put("done", true))
+                if (task != null && !task.optBoolean("done") && !task.optBoolean("deleted")) {
+                    val updated = task.copyJson().put("done", true)
+                    store.edit(profile, updated)
+                    val defTime =
+                        state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
+                            ?: "09:00"
+                    schedule(context.applicationContext, profile, updated, defTime)
                     if (profile != "local") {
                         runCatching { store.sync() }
                     }
@@ -31,6 +36,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 if (notifId != 0) {
                     context.getSystemService(NotificationManager::class.java)?.cancel(notifId)
                 }
+            } catch (_: Exception) {
             } finally {
                 pending.finish()
             }

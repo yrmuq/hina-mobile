@@ -35,12 +35,30 @@ fun parseWeekday(code: String): DayOfWeek? =
         else -> null
     }
 
+fun validateRule(rule: RecurrenceRule): Boolean {
+    if (rule.mode !in setOf("scheduled", "after_completion")) return false
+    if (rule.freq !in setOf("daily", "weekly", "monthly", "yearly")) return false
+    if (rule.interval !in 1..365) return false
+    if (rule.byWeekday.size > 7 || rule.byWeekday.any { parseWeekday(it) == null }) return false
+    if (rule.monthlyDays.size > 32 || rule.monthlyDays.any { it != -1 && it !in 1..31 }) return false
+    if (rule.monthlyWeekdays.size > 35 || rule.monthlyWeekdays.any { it.nth == 0 || it.nth !in -5..5 || parseWeekday(it.weekday) == null }) return false
+    if (rule.byMonth.size > 12 || rule.byMonth.any { it !in 1..12 }) return false
+    if (rule.monthlyMode != null) {
+        if (rule.monthlyMode !in setOf("day_of_month", "last_day", "nth_weekday")) return false
+        if (rule.monthlyMode == "nth_weekday" && (rule.nth == null || rule.nth == 0 || rule.nth !in -5..5 || rule.weekday == null || parseWeekday(rule.weekday) == null)) return false
+    }
+    if (rule.endDate != null && runCatching { LocalDate.parse(rule.endDate) }.isFailure) return false
+    if (rule.maxCount != null && rule.maxCount !in 1..10_000) return false
+    return true
+}
+
 fun extractRule(task: JSONObject): RecurrenceRule? {
     val rec = task.optJSONObject("recurrence")
     if (rec != null) {
         val wds = mutableListOf<String>()
         rec.optJSONArray("byWeekday")?.let { arr ->
             for (i in 0 until arr.length()) {
+                if (arr.isNull(i)) continue
                 val s = arr.optString(i)
                 if (s.isNotEmpty()) wds.add(s)
             }
@@ -57,7 +75,7 @@ fun extractRule(task: JSONObject): RecurrenceRule? {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val n = obj.optInt("nth", 0)
-                val wd = obj.optString("weekday")
+                val wd = obj.optNonNullString("weekday")
                 if (n != 0 && n in -5..5 && parseWeekday(wd) != null) {
                     mWds.add(OrdinalWeekday(n, wd))
                 }
@@ -70,21 +88,25 @@ fun extractRule(task: JSONObject): RecurrenceRule? {
                 if (m in 1..12) bMonth.add(m)
             }
         }
-        return RecurrenceRule(
-            mode = rec.optString("mode", "scheduled").ifBlank { "scheduled" },
-            freq = rec.optString("freq", "daily").ifBlank { "daily" },
-            interval = rec.optInt("interval", 1).coerceIn(1, 365),
-            byWeekday = wds,
-            monthlyMode = rec.optString("monthlyMode").ifBlank { null },
-            nth = if (rec.has("nth") && !rec.isNull("nth")) rec.optInt("nth") else null,
-            weekday = rec.optString("weekday").ifBlank { null },
-            monthlyDays = mDays,
-            monthlyWeekdays = mWds,
-            byMonth = bMonth,
-            endDate = rec.optString("endDate").ifBlank { null },
-            maxCount = if (rec.has("maxCount") && !rec.isNull("maxCount")) rec.optInt("maxCount") else null,
-            completedCount = rec.optInt("completedCount", task.optInt("completedCount", 0)),
-        )
+        val rule =
+            RecurrenceRule(
+                mode = rec.optNonNullString("mode", "scheduled").ifBlank { "scheduled" },
+                freq = rec.optNonNullString("freq", "daily").ifBlank { "daily" },
+                interval = if (rec.has("interval") && !rec.isNull("interval")) rec.optInt("interval", 1) else 1,
+                byWeekday = wds,
+                monthlyMode = rec.optNonNullString("monthlyMode").ifBlank { null },
+                nth = if (rec.has("nth") && !rec.isNull("nth")) rec.optInt("nth") else null,
+                weekday = rec.optNonNullString("weekday").ifBlank { null },
+                monthlyDays = mDays,
+                monthlyWeekdays = mWds,
+                byMonth = bMonth,
+                endDate = rec.optNonNullString("endDate").ifBlank { null },
+                maxCount = if (rec.has("maxCount") && !rec.isNull("maxCount")) rec.optInt("maxCount") else null,
+                completedCount =
+                    if (rec.has("completedCount") && !rec.isNull("completedCount")) rec.optInt("completedCount", 0)
+                    else task.optInt("completedCount", 0),
+            )
+        return if (validateRule(rule)) rule else null
     }
     if (task.optBoolean("daily")) {
         val freq =

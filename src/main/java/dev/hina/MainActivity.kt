@@ -160,14 +160,17 @@ private fun applyLauncherIcon(ctx: Context, style: String) {
     val roundName = ComponentName(ctx, "dev.hina.MainActivityRound")
     val squareName = ComponentName(ctx, "dev.hina.MainActivitySquare")
     val wantRound = style != "square"
+    val enableName = if (wantRound) roundName else squareName
+    val disableName = if (wantRound) squareName else roundName
+    // Enable target alias first so launcher never sees zero enabled entry points.
     pm.setComponentEnabledSetting(
-        roundName,
-        if (wantRound) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+        enableName,
+        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
         PackageManager.DONT_KILL_APP,
     )
     pm.setComponentEnabledSetting(
-        squareName,
-        if (wantRound) PackageManager.COMPONENT_ENABLED_STATE_DISABLED else PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+        disableName,
+        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
         PackageManager.DONT_KILL_APP,
     )
 }
@@ -239,7 +242,7 @@ private fun descendantIds(state: JSONObject, rootId: String): Set<String> {
     while (stack.isNotEmpty()) {
         val cur = stack.removeLast()
         all.forEach { t ->
-            if (t.optString("parent") == cur) {
+            if (t.optNonNullString("parent") == cur) {
                 val cid = t.optString("id")
                 if (seen.add(cid)) {
                     out.add(cid)
@@ -463,7 +466,7 @@ private fun Planner(
 
     fun bound(name: String): String {
         val prefKey = if (name == "inbox") "inboxProject" else "dateProject"
-        val boundPref = state.optJSONObject("preferences")?.optString(prefKey).orEmpty()
+        val boundPref = state.optJSONObject("preferences")?.optNonNullString(prefKey).orEmpty()
         if (boundPref.isNotEmpty() && projects.any { it.optString("id") == boundPref }) {
             return boundPref
         }
@@ -493,6 +496,7 @@ private fun Planner(
                 status =
                     when (e.message) {
                         "HTTP 401" -> text("Session expired. Sign in again.|Сессия истекла. Войди снова.")
+                        "HTTP 403" -> text("Access denied|Нет доступа")
                         "HTTP 409" -> text("Conflict · local draft kept|Конфликт · локальная версия сохранена")
                         else -> text("Offline · retry|Нет связи · повторить") + " " + (e.message?.takeIf { it.startsWith("HTTP") } ?: "")
                     }
@@ -520,12 +524,12 @@ private fun Planner(
     fun save(b: JSONObject, closeScreen: Boolean = true) {
         val item = b.copyJson()
         val p = item.optString("project")
-        val dated = item.optString("day").isNotBlank()
-        if (item.optString("parent").isEmpty()) {
+        val dated = item.optNonNullString("day").isNotBlank()
+        if (item.optNonNullString("parent").isEmpty()) {
             if (p == bound("inbox") && dated) item.put("project", bound("date"))
             if (p == bound("date") && !dated) item.put("project", bound("inbox"))
         }
-        val defTime = state.optJSONObject("preferences")?.optString("defaultReminderTime", "09:00")?.ifBlank { "09:00" } ?: "09:00"
+        val defTime = state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" } ?: "09:00"
         runEdit(closeScreen) { store.edit(profile, item).also { schedule(ctx, profile, item, defTime) } }
     }
 
@@ -770,18 +774,27 @@ private fun Planner(
             .filter { t ->
                 if (query.isNotBlank()) {
                     !t.optBoolean("deleted") &&
+                        !hasDeletedAncestor(state, t) &&
                         listOf("title", "description", "tags").any {
                             t.optString(it).contains(query, true)
                         }
                 } else matchesView(t, view)
             }
             .let { list ->
-                when (sortMode) {
-                    "priority" -> list.sortedWith(compareBy({ it.optInt("priority", 4) }, { it.optString("day") }))
-                    "title" -> list.sortedBy { it.optString("title").lowercase() }
-                    "date" -> list.sortedWith(compareBy({ it.optString("day") }, { it.optInt("priority", 4) }))
-                    else -> list.sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("day") }))
-                }
+                val sorted =
+                    when (sortMode) {
+                        "priority" -> list.sortedWith(compareBy({ it.optInt("priority", 4) }, { it.optNonNullString("day") }))
+                        "title" -> list.sortedBy { it.optString("title").lowercase() }
+                        "date" -> list.sortedWith(compareBy({ it.optNonNullString("day") }, { it.optInt("priority", 4) }))
+                        else -> list.sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optNonNullString("day") }))
+                    }
+                if (view == "today" && query.isEmpty()) {
+                    val todayStr = today.toString()
+                    sorted.sortedByDescending {
+                        val d = it.optNonNullString("day")
+                        d.isNotEmpty() && d < todayStr && !it.optBoolean("done")
+                    }
+                } else sorted
             }
 
     val isFlatView =
@@ -796,7 +809,7 @@ private fun Planner(
             val byParent = mutableMapOf<String, MutableList<JSONObject>>()
             val roots = mutableListOf<JSONObject>()
             selected.forEach { t ->
-                val par = t.optString("parent")
+                val par = t.optNonNullString("parent")
                 if (par.isNotEmpty() && par in visIds) {
                     byParent.getOrPut(par) { mutableListOf() }.add(t)
                 } else roots.add(t)
@@ -920,13 +933,13 @@ private fun Planner(
                 val archivedProjects = projects.filter { !isHidden(it) && !it.optBoolean("deleted") && it.optBoolean("archived") }
                 val topProjects =
                     visibleProjects
-                        .filter { it.optString("parent").isBlank() }
+                        .filter { it.optNonNullString("parent").isBlank() }
                         .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("name") }))
                 topProjects.forEachIndexed { pIdx, p ->
                     val pid = p.getString("id")
                     val children =
                         visibleProjects
-                            .filter { it.optString("parent") == pid }
+                            .filter { it.optNonNullString("parent") == pid }
                             .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("name") }))
                     val isCollapsed = collapsed[pid] == true
                     val cnt = tasks.count { matchesView(it, pid) }
@@ -971,14 +984,19 @@ private fun Planner(
                                         val mutable = topProjects.toMutableList()
                                         val moved = mutable.removeAt(pIdx)
                                         mutable.add(pIdx - 1, moved)
+                                        val curState = state
+                                        val prevOrders = topProjects.associate { it.getString("id") to it.optString("sortOrder", "n") }
                                         runEdit(false) {
-                                            var out = state
+                                            var out = curState
                                             mutable.forEachIndexed { idx, row ->
-                                                out =
-                                                    store.patchProject(
-                                                        row.getString("id"),
-                                                        JSONObject().put("sortOrder", String.format(Locale.ROOT, "%06d", idx)),
-                                                    )
+                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
+                                                if (prevOrders[row.getString("id")] != nextSort) {
+                                                    out =
+                                                        store.patchProject(
+                                                            row.getString("id"),
+                                                            JSONObject().put("sortOrder", nextSort),
+                                                        )
+                                                }
                                             }
                                             out
                                         }
@@ -995,14 +1013,19 @@ private fun Planner(
                                         val mutable = topProjects.toMutableList()
                                         val moved = mutable.removeAt(pIdx)
                                         mutable.add(pIdx + 1, moved)
+                                        val curState = state
+                                        val prevOrders = topProjects.associate { it.getString("id") to it.optString("sortOrder", "n") }
                                         runEdit(false) {
-                                            var out = state
+                                            var out = curState
                                             mutable.forEachIndexed { idx, row ->
-                                                out =
-                                                    store.patchProject(
-                                                        row.getString("id"),
-                                                        JSONObject().put("sortOrder", String.format(Locale.ROOT, "%06d", idx)),
-                                                    )
+                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
+                                                if (prevOrders[row.getString("id")] != nextSort) {
+                                                    out =
+                                                        store.patchProject(
+                                                            row.getString("id"),
+                                                            JSONObject().put("sortOrder", nextSort),
+                                                        )
+                                                }
                                             }
                                             out
                                         }
@@ -1454,8 +1477,8 @@ private fun Planner(
                                     lastUndo = null
                                     if (isOnlineRec) {
                                         runEdit(false) {
-                                            store.undoTask(prevTask.getString("id"))
                                             store.sync()
+                                            store.undoTask(prevTask.getString("id"))
                                         }
                                     } else {
                                         save(prevTask, closeScreen = false)
@@ -1516,19 +1539,52 @@ private fun Planner(
                             onError = { status = it },
                             onImportIcs = { picker.launch(arrayOf("*/*")) },
                             onImportCalDav = { caldavOpen = true },
-                            onLocal = { runEdit { store.local() } },
-                            onLogout = { runEdit { store.logout() } },
+                            onLocal = {
+                                infoBanner = ""
+                                infoBannerSensitive = false
+                                lastUndo = null
+                                view = "today"
+                                query = ""
+                                searchOpen = false
+                                runEdit { store.local() }
+                            },
+                            onLogout = {
+                                infoBanner = ""
+                                infoBannerSensitive = false
+                                lastUndo = null
+                                view = "today"
+                                query = ""
+                                searchOpen = false
+                                runEdit { store.logout() }
+                            },
                             onLogin = { host, c ->
-                                runEdit {
-                                    val res = store.login(host, c)
-                                    res.optJSONArray("lastRecoveryCodes")?.let { arr ->
-                                        val codes = (0 until arr.length()).map { arr.getString(it) }
-                                        infoBanner =
-                                            text("Save recovery codes:|Сохрани резервные коды:") +
-                                                " " + codes.joinToString("  ")
-                                        infoBannerSensitive = true
+                                scope.launch {
+                                    try {
+                                        val res = withContext(Dispatchers.IO) { store.login(host, c) }
+                                        state = res
+                                        lastUndo = null
+                                        view = "today"
+                                        query = ""
+                                        searchOpen = false
+                                        val arr = res.optJSONArray("lastRecoveryCodes")
+                                        if (arr != null && arr.length() > 0) {
+                                            val codes = (0 until arr.length()).map { arr.getString(it) }
+                                            infoBanner =
+                                                text("Save recovery codes:|Сохрани резервные коды:") +
+                                                    " " + codes.joinToString("  ")
+                                            infoBannerSensitive = true
+                                        } else {
+                                            infoBanner = ""
+                                            infoBannerSensitive = false
+                                        }
+                                        screen = "list"
+                                        status = ""
+                                        if (res.optString("id") != "local") refresh()
+                                    } catch (e: Exception) {
+                                        status =
+                                            e.message?.takeIf { it.startsWith("HTTP") || it.startsWith("HINA-") }
+                                                ?: text("Check input or connection|Проверь данные и подключение")
                                     }
-                                    res
                                 }
                             },
                             onDomainChanged = { updated ->
@@ -1570,60 +1626,64 @@ private fun Planner(
                             },
                         )
                     "share" -> {
-                        var login by remember { mutableStateOf("") }
+                        val rootId = current?.optNonNullString("root")?.ifBlank { view } ?: view
+                        var login by remember(view) { mutableStateOf("") }
                         var inviteColor by remember(view) { mutableStateOf("") }
                         var targetActorId by remember(view) { mutableStateOf<String?>(null) }
                         val me = state.optString("login")
                         val meId = state.optString("id").substringAfter("|", "")
-                        val isOwner = meId.isNotEmpty() && current?.optString("owner") == meId
+                        val isOwner = meId.isNotEmpty() && current?.optNonNullString("owner") == meId
                         val curMembers = current?.rows("members").orEmpty()
                         val activeEntry =
                             if (targetActorId != null) curMembers.find { it.optString("id") == targetActorId }
                             else curMembers.find { it.optString("login") == me }
-                        var mColor by remember(view, targetActorId) { mutableStateOf(activeEntry?.optString("color").orEmpty()) }
-                        var mRole by remember(view, targetActorId) { mutableStateOf(activeEntry?.optString("role").orEmpty().ifBlank { "editor" }) }
-                        var nCreate by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyCreate", true) ?: true) }
-                        var nEdit by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyEdit", true) ?: true) }
-                        var nDelete by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyDelete", true) ?: true) }
-                        var nComplete by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyComplete", true) ?: true) }
-                        var nComment by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyComment", true) ?: true) }
-                        var nInvite by remember(view, targetActorId) { mutableStateOf(activeEntry?.optBoolean("notifyInvite", true) ?: true) }
+                        val entryKey = activeEntry?.toString().orEmpty()
+                        var mColor by remember(view, targetActorId, entryKey) { mutableStateOf(activeEntry?.optNonNullString("color").orEmpty()) }
+                        var mRole by remember(view, targetActorId, entryKey) { mutableStateOf(activeEntry?.optNonNullString("role").orEmpty().ifBlank { "editor" }) }
+                        var nCreate by remember(view, targetActorId, entryKey) { mutableStateOf(activeEntry?.optBoolean("notifyCreate", true) ?: true) }
+                        var nEdit by remember(view, targetActorId, entryKey) { mutableStateOf(activeEntry?.optBoolean("notifyEdit", true) ?: true) }
+                        var nDelete by remember(view, targetActorId, entryKey) { mutableStateOf(activeEntry?.optBoolean("notifyDelete", true) ?: true) }
+                        var nComplete by remember(view, targetActorId, entryKey) { mutableStateOf(activeEntry?.optBoolean("notifyComplete", true) ?: true) }
+                        var nComment by remember(view, targetActorId, entryKey) { mutableStateOf(activeEntry?.optBoolean("notifyComment", true) ?: true) }
+                        var nInvite by remember(view, targetActorId, entryKey) { mutableStateOf(activeEntry?.optBoolean("notifyInvite", true) ?: true) }
                         Column(
                             Modifier.verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Field("Member login|Логин участника", login) { login = it }
-                            Text(text("Invite color|Цвет участника"), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
-                            Strip {
-                                colorSwatches.forEach { hex ->
-                                    val c = parseColorHex(hex) ?: MaterialTheme.colorScheme.surfaceVariant
-                                    Box(
-                                        Modifier.size(26.dp)
-                                            .background(c, CircleShape)
-                                            .border(
-                                                if (inviteColor == hex) 3.dp else 1.dp,
-                                                if (inviteColor == hex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                                CircleShape,
-                                            )
-                                            .clickable { inviteColor = hex }
-                                    )
-                                }
-                            }
-                            Button(
-                                enabled = login.isNotBlank(),
-                                onClick = {
-                                    val targetLogin = login.trim()
-                                    val targetColor = inviteColor
-                                    login = ""
-                                    inviteColor = ""
-                                    runEdit(false) {
-                                        store.share(profile, view, targetLogin, targetColor)
-                                        store.load()
+                            if (isOwner) {
+                                Field("Member login|Логин участника", login) { login = it }
+                                Text(text("Invite color|Цвет участника"), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+                                Strip {
+                                    colorSwatches.forEach { hex ->
+                                        val c = parseColorHex(hex) ?: MaterialTheme.colorScheme.surfaceVariant
+                                        Box(
+                                            Modifier.size(26.dp)
+                                                .background(c, CircleShape)
+                                                .border(
+                                                    if (inviteColor == hex) 3.dp else 1.dp,
+                                                    if (inviteColor == hex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                                    CircleShape,
+                                                )
+                                                .clickable { inviteColor = hex }
+                                        )
                                     }
-                                },
-                            ) { Text(text("Share entire project|Открыть доступ ко всему проекту")) }
+                                }
+                                Button(
+                                    enabled = login.isNotBlank(),
+                                    onClick = {
+                                        val targetLogin = login.trim()
+                                        val targetColor = inviteColor
+                                        login = ""
+                                        inviteColor = ""
+                                        runEdit(false) {
+                                            store.share(profile, rootId, targetLogin, targetColor)
+                                            store.load()
+                                        }
+                                    },
+                                ) { Text(text("Share entire project|Открыть доступ ко всему проекту")) }
+                            }
                             if (curMembers.isNotEmpty()) {
-                                HorizontalDivider()
+                                if (isOwner) HorizontalDivider()
                                 Text(text("Members|Участники"), fontWeight = FontWeight.Bold)
                                 curMembers.forEach { m ->
                                     val mId = m.optString("id")
@@ -1645,7 +1705,7 @@ private fun Planner(
                                                     onClick = {
                                                         if (targetActorId == mId) targetActorId = null
                                                         runEdit(false) {
-                                                            store.share(profile, view, mLogin, remove = true)
+                                                            store.share(profile, rootId, mLogin, remove = true)
                                                             store.load()
                                                         }
                                                     }
@@ -1654,81 +1714,83 @@ private fun Planner(
                                         }
                                     }
                                 }
-                                HorizontalDivider()
-                                Text(
-                                    buildString {
-                                        append(text("Project notifications|Уведомления по проекту"))
-                                        val editingWho = activeEntry?.optString("login").orEmpty()
-                                        if (editingWho.isNotEmpty()) append(" · $editingWho")
-                                    },
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                if (isOwner && targetActorId != null) {
+                                if (!(isOwner && targetActorId == null)) {
+                                    HorizontalDivider()
+                                    Text(
+                                        buildString {
+                                            append(text("Project notifications|Уведомления по проекту"))
+                                            val editingWho = activeEntry?.optNonNullString("login").orEmpty()
+                                            if (editingWho.isNotEmpty()) append(" · $editingWho")
+                                        },
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    if (isOwner && targetActorId != null) {
+                                        Strip {
+                                            Text(text("Role|Роль"), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+                                            FilterChip(
+                                                selected = mRole != "viewer",
+                                                onClick = { mRole = "editor" },
+                                                label = { Text(text("Editor|Редактор")) },
+                                            )
+                                            FilterChip(
+                                                selected = mRole == "viewer",
+                                                onClick = { mRole = "viewer" },
+                                                label = { Text(text("Viewer|Наблюдатель")) },
+                                            )
+                                        }
+                                    }
                                     Strip {
-                                        Text(text("Role|Роль"), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
-                                        FilterChip(
-                                            selected = mRole != "viewer",
-                                            onClick = { mRole = "editor" },
-                                            label = { Text(text("Editor|Редактор")) },
-                                        )
-                                        FilterChip(
-                                            selected = mRole == "viewer",
-                                            onClick = { mRole = "viewer" },
-                                            label = { Text(text("Viewer|Наблюдатель")) },
-                                        )
+                                        FilterChip(nCreate, { nCreate = !nCreate }, { Text(text("Create|Создание")) })
+                                        FilterChip(nEdit, { nEdit = !nEdit }, { Text(text("Edit|Правка")) })
+                                        FilterChip(nDelete, { nDelete = !nDelete }, { Text(text("Delete|Удаление")) })
                                     }
-                                }
-                                Strip {
-                                    FilterChip(nCreate, { nCreate = !nCreate }, { Text(text("Create|Создание")) })
-                                    FilterChip(nEdit, { nEdit = !nEdit }, { Text(text("Edit|Правка")) })
-                                    FilterChip(nDelete, { nDelete = !nDelete }, { Text(text("Delete|Удаление")) })
-                                }
-                                Strip {
-                                    FilterChip(nComplete, { nComplete = !nComplete }, { Text(text("Complete|Выполнение")) })
-                                    FilterChip(nComment, { nComment = !nComment }, { Text(text("Comment|Комментарий")) })
-                                    FilterChip(nInvite, { nInvite = !nInvite }, { Text(text("Invite|Приглашение")) })
-                                }
-                                Strip {
-                                    colorSwatches.forEach { hex ->
-                                        val c = parseColorHex(hex) ?: MaterialTheme.colorScheme.surfaceVariant
-                                        Box(
-                                            Modifier.size(26.dp)
-                                                .background(c, CircleShape)
-                                                .border(
-                                                    if (mColor == hex) 3.dp else 1.dp,
-                                                    if (mColor == hex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                                    CircleShape,
-                                                )
-                                                .clickable { mColor = hex }
-                                        )
+                                    Strip {
+                                        FilterChip(nComplete, { nComplete = !nComplete }, { Text(text("Complete|Выполнение")) })
+                                        FilterChip(nComment, { nComment = !nComment }, { Text(text("Comment|Комментарий")) })
+                                        FilterChip(nInvite, { nInvite = !nInvite }, { Text(text("Invite|Приглашение")) })
                                     }
-                                }
-                                Button(
-                                    onClick = {
-                                        val body =
-                                            JSONObject()
-                                                .put("color", mColor)
-                                                .put("notifyCreate", nCreate)
-                                                .put("notifyEdit", nEdit)
-                                                .put("notifyDelete", nDelete)
-                                                .put("notifyComplete", nComplete)
-                                                .put("notifyComment", nComment)
-                                                .put("notifyInvite", nInvite)
-                                        targetActorId?.let {
-                                            body.put("actor", it)
-                                            if (isOwner) body.put("role", mRole)
-                                        }
-                                        scope.launch {
-                                            runCatching {
-                                                withContext(Dispatchers.IO) { store.updateMemberSettings(view, body) }
-                                            }.onSuccess {
-                                                infoBanner = text("Saved|Сохранено")
-                                                infoBannerSensitive = false
-                                                refresh()
-                                            }.onFailure { e -> status = e.message ?: "Error" }
+                                    Strip {
+                                        colorSwatches.forEach { hex ->
+                                            val c = parseColorHex(hex) ?: MaterialTheme.colorScheme.surfaceVariant
+                                            Box(
+                                                Modifier.size(26.dp)
+                                                    .background(c, CircleShape)
+                                                    .border(
+                                                        if (mColor == hex) 3.dp else 1.dp,
+                                                        if (mColor == hex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                                        CircleShape,
+                                                    )
+                                                    .clickable { mColor = hex }
+                                            )
                                         }
                                     }
-                                ) { Text(text("Save notifications|Сохранить уведомления")) }
+                                    Button(
+                                        onClick = {
+                                            val body =
+                                                JSONObject()
+                                                    .put("color", mColor)
+                                                    .put("notifyCreate", nCreate)
+                                                    .put("notifyEdit", nEdit)
+                                                    .put("notifyDelete", nDelete)
+                                                    .put("notifyComplete", nComplete)
+                                                    .put("notifyComment", nComment)
+                                                    .put("notifyInvite", nInvite)
+                                            targetActorId?.let {
+                                                body.put("actor", it)
+                                                if (isOwner) body.put("role", mRole)
+                                            }
+                                            scope.launch {
+                                                runCatching {
+                                                    withContext(Dispatchers.IO) { store.updateMemberSettings(rootId, body) }
+                                                }.onSuccess {
+                                                    infoBanner = text("Saved|Сохранено")
+                                                    infoBannerSensitive = false
+                                                    refresh()
+                                                }.onFailure { e -> status = e.message ?: "Error" }
+                                            }
+                                        }
+                                    ) { Text(text("Save notifications|Сохранить уведомления")) }
+                                }
                             }
                         }
                     }
@@ -1789,7 +1851,7 @@ private fun Planner(
                                 if (isFlatView) emptySet<String>()
                                 else {
                                     val vis = selected.map { it.optString("id") }.toSet()
-                                    selected.mapNotNull { it.optString("parent").takeIf { p -> p.isNotEmpty() && p in vis } }.toSet()
+                                    selected.mapNotNull { it.optNonNullString("parent").takeIf { p -> p.isNotEmpty() && p in vis } }.toSet()
                                 }
                             }
                         LazyColumn(
@@ -1832,13 +1894,15 @@ private fun Planner(
                                 }
                             }
                             items(orderedSelected, key = { it.first.getString("id") }) { (t, depth) ->
-                                val day = t.optString("day")
-                                val late = day.isNotEmpty() && day < today.toString() && !t.optBoolean("done")
+                                val day = t.optNonNullString("day")
+                                val todayStr = today.toString()
+                                val late = day.isNotEmpty() && day < todayStr && !t.optBoolean("done")
                                 if (
                                     view == "today" &&
                                         query.isEmpty() &&
                                         selected.firstOrNull {
-                                            (it.optString("day") < today.toString()) == late
+                                            val d = it.optNonNullString("day")
+                                            (d.isNotEmpty() && d < todayStr && !it.optBoolean("done")) == late
                                         } == t
                                 ) {
                                     Text(
@@ -1849,7 +1913,7 @@ private fun Planner(
                                     )
                                 }
                                 val done = t.optBoolean("done")
-                                val byName = t.optString("byName")
+                                val byName = t.optNonNullString("byName")
                                 val memberColor =
                                     if (done && byName.isNotEmpty()) {
                                         projects
@@ -1948,8 +2012,8 @@ private fun Planner(
                                                 if (kids.isNotEmpty()) "${kids.count { it.optBoolean("done") }}/${kids.size}"
                                                 else null
                                             val parentLabel =
-                                                if (isFlatView && t.optString("parent").isNotEmpty())
-                                                    tasks.find { it.optString("id") == t.optString("parent") }
+                                                if (isFlatView && t.optNonNullString("parent").isNotEmpty())
+                                                    tasks.find { it.optString("id") == t.optNonNullString("parent") }
                                                         ?.optString("title")
                                                         ?.let { "↳ $it" }
                                                 else null
@@ -1962,13 +2026,13 @@ private fun Planner(
                                                     kidsBadge,
                                                 ).joinToString(" ")
                                             val compAtBadge =
-                                                if (done && t.optString("completedAt").isNotBlank()) {
-                                                    "✓ " + t.optString("completedAt").take(16).replace('T', ' ')
+                                                if (done && t.optNonNullString("completedAt").isNotBlank()) {
+                                                    "✓ " + t.optNonNullString("completedAt").take(16).replace('T', ' ')
                                                 } else ""
                                             val compCntBadge =
                                                 t.optInt("completedCount", 0).takeIf { it > 0 }?.let { "↻$it" }.orEmpty()
                                             val sub =
-                                                listOf(day + missedBadge, t.optString("time"), compAtBadge, compCntBadge, projName, parentLabel.orEmpty(), tagsStr, extras)
+                                                listOf(day + missedBadge, t.optNonNullString("time"), compAtBadge, compCntBadge, projName, parentLabel.orEmpty(), tagsStr, extras)
                                                     .filter { it.isNotBlank() }
                                                     .joinToString(" · ")
                                             if (sub.isNotEmpty()) {
@@ -2022,10 +2086,15 @@ private fun Planner(
                                                                         val mutable = listNow.toMutableList()
                                                                         val moved = mutable.removeAt(from)
                                                                         mutable.add(to, moved)
+                                                                        val curState = state
+                                                                        val prevOrders = listNow.associate { it.optString("id") to it.optString("sortOrder", "n") }
                                                                         runEdit(false) {
-                                                                            var out = state
+                                                                            var out = curState
                                                                             mutable.forEachIndexed { idx, row ->
-                                                                                out = store.edit(profile, row.copyJson().put("sortOrder", String.format("%06d", idx)))
+                                                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
+                                                                                if (prevOrders[row.optString("id")] != nextSort) {
+                                                                                    out = store.edit(profile, row.copyJson().put("sortOrder", nextSort))
+                                                                                }
                                                                             }
                                                                             out
                                                                         }
@@ -2040,10 +2109,15 @@ private fun Planner(
                                                         val mutable = selected.toMutableList()
                                                         val moved = mutable.removeAt(curIdx)
                                                         mutable.add(curIdx - 1, moved)
+                                                        val curState = state
+                                                        val prevOrders = selected.associate { it.optString("id") to it.optString("sortOrder", "n") }
                                                         runEdit(false) {
-                                                            var out = state
+                                                            var out = curState
                                                             mutable.forEachIndexed { idx, row ->
-                                                                out = store.edit(profile, row.copyJson().put("sortOrder", String.format("%06d", idx)))
+                                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
+                                                                if (prevOrders[row.optString("id")] != nextSort) {
+                                                                    out = store.edit(profile, row.copyJson().put("sortOrder", nextSort))
+                                                                }
                                                             }
                                                             out
                                                         }
@@ -2057,10 +2131,15 @@ private fun Planner(
                                                         val mutable = selected.toMutableList()
                                                         val moved = mutable.removeAt(curIdx)
                                                         mutable.add(curIdx + 1, moved)
+                                                        val curState = state
+                                                        val prevOrders = selected.associate { it.optString("id") to it.optString("sortOrder", "n") }
                                                         runEdit(false) {
-                                                            var out = state
+                                                            var out = curState
                                                             mutable.forEachIndexed { idx, row ->
-                                                                out = store.edit(profile, row.copyJson().put("sortOrder", String.format("%06d", idx)))
+                                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
+                                                                if (prevOrders[row.optString("id")] != nextSort) {
+                                                                    out = store.edit(profile, row.copyJson().put("sortOrder", nextSort))
+                                                                }
                                                             }
                                                             out
                                                         }
@@ -2098,11 +2177,12 @@ private fun ProjectForm(
     parentId: String?,
     onSave: (String, String, String, String) -> Unit,
 ) {
-    var name by remember { mutableStateOf(initial.optString("name")) }
-    var icon by remember { mutableStateOf(initial.optString("icon", "📂").ifBlank { "📂" }) }
-    var color by remember { mutableStateOf(initial.optString("color")) }
-    var description by remember { mutableStateOf(initial.optString("description")) }
-    var group by remember { mutableStateOf("💻") }
+    val formKey = Triple(initial.optString("id"), isEdit, parentId)
+    var name by remember(formKey) { mutableStateOf(initial.optString("name")) }
+    var icon by remember(formKey) { mutableStateOf(initial.optString("icon", "📂").ifBlank { "📂" }) }
+    var color by remember(formKey) { mutableStateOf(initial.optString("color")) }
+    var description by remember(formKey) { mutableStateOf(initial.optString("description")) }
+    var group by remember(formKey) { mutableStateOf("💻") }
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
             if (isEdit) text("Edit project|Изменить проект")
@@ -2174,10 +2254,11 @@ private fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE) }
+    val profileId = state.optString("id")
     var pushMode by remember { mutableStateOf(prefs.getString("push_mode", "periodic") ?: "periodic") }
     val lastSyncAt = prefs.getString("last_sync_at", "").orEmpty()
-    var host by remember { mutableStateOf(state.optString("host", "https://")) }
-    var name by remember { mutableStateOf(state.optString("login")) }
+    var host by remember(profileId) { mutableStateOf(state.optString("host", "https://")) }
+    var name by remember(profileId) { mutableStateOf(state.optString("login")) }
     var pw by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var recovery by remember { mutableStateOf("") }
@@ -2186,25 +2267,25 @@ private fun SettingsScreen(
     var tokNeverExpires by remember { mutableStateOf(false) }
     var tokExpiryDays by remember { mutableStateOf("90") }
     var tokAllProjects by remember { mutableStateOf(true) }
-    val tokProjectIds = remember { mutableStateMapOf<String, Boolean>() }
+    val tokProjectIds = remember(profileId) { mutableStateMapOf<String, Boolean>() }
     val tokPerms =
         remember {
             mutableStateMapOf<String, Boolean>().apply {
                 allTokenPerms.forEach { p -> put(p, p != "webhooks:manage") }
             }
         }
-    var sessions by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var grants by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var webhooks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var serverInfo by remember { mutableStateOf("") }
-    var regenCode by remember { mutableStateOf("") }
-    var userColor by remember(state.optJSONObject("preferences")?.optString("userColor")) {
-        mutableStateOf(state.optJSONObject("preferences")?.optString("userColor").orEmpty())
+    var sessions by remember(profileId) { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var grants by remember(profileId) { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var webhooks by remember(profileId) { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var serverInfo by remember(profileId) { mutableStateOf("") }
+    var regenCode by remember(profileId) { mutableStateOf("") }
+    var userColor by remember(profileId, state.optJSONObject("preferences")?.optNonNullString("userColor")) {
+        mutableStateOf(state.optJSONObject("preferences")?.optNonNullString("userColor").orEmpty())
     }
     var whName by remember { mutableStateOf("") }
     var whUrl by remember { mutableStateOf("https://") }
     var whAllProjects by remember { mutableStateOf(true) }
-    val whProjectIds = remember { mutableStateMapOf<String, Boolean>() }
+    val whProjectIds = remember(profileId) { mutableStateMapOf<String, Boolean>() }
     val whEvents =
         remember {
             mutableStateMapOf<String, Boolean>().apply {
@@ -2213,8 +2294,8 @@ private fun SettingsScreen(
         }
     val pushStatus = prefs.getString("push_status", "").orEmpty()
     val protocolWarning = prefs.getBoolean("protocol_warning", false)
-    var defRemTime by remember {
-        mutableStateOf(state.optJSONObject("preferences")?.optString("defaultReminderTime", "09:00")?.ifBlank { "09:00" } ?: "09:00")
+    var defRemTime by remember(profileId, state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime")) {
+        mutableStateOf(state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" } ?: "09:00")
     }
     var mapRemote by remember { mutableStateOf("") }
     var mapLocal by remember { mutableStateOf("") }
@@ -2229,28 +2310,36 @@ private fun SettingsScreen(
             }.getOrDefault(emptyList<Pair<String, String>>())
         )
     }
-    var remCodes by remember { mutableStateOf(0) }
+    var remCodes by remember(profileId) { mutableStateOf(0) }
     val secret = remember { newSeed() }
 
-    LaunchedEffect(online) {
+    LaunchedEffect(online, profileId) {
         if (online) {
-            withContext(Dispatchers.IO) {
-                runCatching { store.listSessions() }.getOrNull()?.let { s ->
-                    sessions = s.rows("sessions")
-                    remCodes = s.optInt("recoveryCodesRemaining", 0)
+            val (sRes, gRes, wRes, iRes) =
+                withContext(Dispatchers.IO) {
+                    val s = runCatching { store.listSessions() }.getOrNull()
+                    val g = runCatching { store.listGrants() }.getOrNull()
+                    val w = runCatching { store.listWebhooks() }.getOrNull()
+                    val inf = runCatching { store.fetchInfo() }.getOrNull()
+                    listOf(s, g, w, inf)
                 }
-                runCatching { store.listGrants() }.getOrNull()?.let { g ->
-                    grants = g.rows("grants")
-                }
-                runCatching { store.listWebhooks() }.getOrNull()?.let { w ->
-                    webhooks = w.rows("webhooks")
-                }
-                runCatching { store.fetchInfo() }.getOrNull()?.let { inf ->
-                    val ver = inf.optString("version")
-                    val sid = inf.optString("serverId")
-                    if (ver.isNotEmpty() || sid.isNotEmpty()) serverInfo = "v$ver · ID $sid"
-                }
+            sRes?.let { s ->
+                sessions = s.rows("sessions")
+                remCodes = s.optInt("recoveryCodesRemaining", 0)
             }
+            gRes?.let { g -> grants = g.rows("grants") }
+            wRes?.let { w -> webhooks = w.rows("webhooks") }
+            iRes?.let { inf ->
+                val ver = inf.optNonNullString("version")
+                val sid = inf.optNonNullString("serverId")
+                if (ver.isNotEmpty() || sid.isNotEmpty()) serverInfo = "v$ver · ID $sid"
+            }
+        } else {
+            sessions = emptyList()
+            grants = emptyList()
+            webhooks = emptyList()
+            serverInfo = ""
+            remCodes = 0
         }
     }
 
@@ -2390,6 +2479,7 @@ private fun SettingsScreen(
                                 CircleShape,
                             )
                             .clickable {
+                                val prevColor = userColor
                                 userColor = hex
                                 scope.launch {
                                     runCatching {
@@ -2397,6 +2487,10 @@ private fun SettingsScreen(
                                             store.patchPreferences(JSONObject().put("userColor", hex))
                                         }
                                     }.onSuccess { onPrefsUpdated(it) }
+                                        .onFailure { e ->
+                                            userColor = prevColor
+                                            onError(e.message ?: "Error")
+                                        }
                                 }
                             }
                     )
@@ -2456,9 +2550,11 @@ private fun SettingsScreen(
                     )
                     TextButton(
                         onClick = {
+                            val sid = s.getString("id")
                             scope.launch {
-                                withContext(Dispatchers.IO) { runCatching { store.revokeSession(s.getString("id")) } }
-                                sessions = sessions.filterNot { it.getString("id") == s.getString("id") }
+                                runCatching { withContext(Dispatchers.IO) { store.revokeSession(sid) } }
+                                    .onSuccess { sessions = sessions.filterNot { it.getString("id") == sid } }
+                                    .onFailure { e -> onError(e.message ?: "Error") }
                             }
                         }
                     ) { Text(text("Revoke|Отозвать")) }
@@ -2476,7 +2572,7 @@ private fun SettingsScreen(
                 )
                 if (!tokAllProjects) {
                     state.rows("projects")
-                        .filter { !it.optBoolean("deleted") && it.optString("parent").isBlank() }
+                        .filter { !it.optBoolean("deleted") && it.optNonNullString("parent").isBlank() }
                         .forEach { p ->
                             val pid = p.getString("id")
                             val sel = tokProjectIds[pid] == true
@@ -2632,9 +2728,11 @@ private fun SettingsScreen(
                     }
                     TextButton(
                         onClick = {
+                            val gid = g.getString("id")
                             scope.launch {
-                                withContext(Dispatchers.IO) { runCatching { store.revokeGrant(g.getString("id")) } }
-                                grants = grants.filterNot { it.getString("id") == g.getString("id") }
+                                runCatching { withContext(Dispatchers.IO) { store.revokeGrant(gid) } }
+                                    .onSuccess { grants = grants.filterNot { it.getString("id") == gid } }
+                                    .onFailure { e -> onError(e.message ?: "Error") }
                             }
                         }
                     ) { Text(text("Revoke|Отозвать")) }
@@ -2651,7 +2749,7 @@ private fun SettingsScreen(
                 )
                 if (!whAllProjects) {
                     state.rows("projects")
-                        .filter { !it.optBoolean("deleted") && it.optString("parent").isBlank() }
+                        .filter { !it.optBoolean("deleted") && it.optNonNullString("parent").isBlank() }
                         .forEach { p ->
                             val pid = p.getString("id")
                             val sel = whProjectIds[pid] == true
@@ -2684,6 +2782,16 @@ private fun SettingsScreen(
                         onError(text("Name and URL required|Нужны название и адрес"))
                         return@Button
                     }
+                    val whUri = runCatching { java.net.URI(whUrl.trim()) }.getOrNull()
+                    if (
+                        whUri == null ||
+                            !whUri.scheme.equals("https", ignoreCase = true) ||
+                            whUri.host.isNullOrBlank() ||
+                            whUri.userInfo != null
+                    ) {
+                        onError(text("Use a valid https:// URL|Укажи корректный https:// адрес"))
+                        return@Button
+                    }
                     if (!whAllProjects && selProjs.isEmpty()) {
                         onError(text("Select at least one project|Выбери хотя бы один проект"))
                         return@Button
@@ -2696,7 +2804,7 @@ private fun SettingsScreen(
                         try {
                             val res =
                                 withContext(Dispatchers.IO) {
-                                    store.createWebhook(whName, whUrl, whAllProjects, selProjs, selEvents)
+                                    store.createWebhook(whName.trim(), whUrl.trim(), whAllProjects, selProjs, selEvents)
                                 }
                             onInfo("Webhook secret: " + res.optString("secret"), true)
                             whName = ""
@@ -2732,9 +2840,11 @@ private fun SettingsScreen(
                     }
                     TextButton(
                         onClick = {
+                            val wid = w.getString("id")
                             scope.launch {
-                                withContext(Dispatchers.IO) { runCatching { store.deleteWebhook(w.getString("id")) } }
-                                webhooks = webhooks.filterNot { it.getString("id") == w.getString("id") }
+                                runCatching { withContext(Dispatchers.IO) { store.deleteWebhook(wid) } }
+                                    .onSuccess { webhooks = webhooks.filterNot { it.getString("id") == wid } }
+                                    .onFailure { e -> onError(e.message ?: "Error") }
                             }
                         }
                     ) { Text(text("Delete|Удалить")) }
@@ -2758,8 +2868,8 @@ private fun SettingsScreen(
         HorizontalDivider()
         Text(text("Project bindings & defaults|Привязки разделов и время"), fontWeight = FontWeight.Bold)
         val curPrefs = state.optJSONObject("preferences") ?: JSONObject()
-        val curInbox = curPrefs.optString("inboxProject")
-        val curDate = curPrefs.optString("dateProject")
+        val curInbox = curPrefs.optNonNullString("inboxProject")
+        val curDate = curPrefs.optNonNullString("dateProject")
         Strip {
             Text("Inbox →", fontSize = 12.sp)
             state.rows("projects").filterNot { it.optBoolean("deleted") }.forEach { p ->
@@ -2773,6 +2883,7 @@ private fun SettingsScreen(
                                     store.patchPreferences(JSONObject().put("inboxProject", pid))
                                 }
                             }.onSuccess { onPrefsUpdated(it) }
+                                .onFailure { e -> onError(e.message ?: "Error") }
                         }
                     },
                     label = { Text(label(p.optString("name"))) },
@@ -2792,6 +2903,7 @@ private fun SettingsScreen(
                                     store.patchPreferences(JSONObject().put("dateProject", pid))
                                 }
                             }.onSuccess { onPrefsUpdated(it) }
+                                .onFailure { e -> onError(e.message ?: "Error") }
                         }
                     },
                     label = { Text(label(p.optString("name"))) },
@@ -2881,25 +2993,28 @@ private fun EditTask(
     onCreateChild: (JSONObject, String) -> Unit,
     save: (JSONObject) -> Unit,
 ) {
-    var b by remember(t.optString("id")) { mutableStateOf(t.copyJson()) }
-    var mdPreview by remember { mutableStateOf(false) }
-    var newComment by remember { mutableStateOf("") }
+    val taskKey = t.optString("id")
+    var b by remember(taskKey) { mutableStateOf(t.copyJson()) }
+    var mdPreview by remember(taskKey) { mutableStateOf(false) }
+    var newComment by remember(taskKey) { mutableStateOf("") }
     fun set(k: String, v: Any) {
         b = b.copyJson().put(k, v)
     }
 
     val rec = b.optJSONObject("recurrence")
-    var recInterval by remember { mutableStateOf((rec?.optInt("interval", 1) ?: 1).toString()) }
-    var recEnd by remember { mutableStateOf(rec?.optString("endDate").orEmpty()) }
-    var recMax by remember { mutableStateOf(if (rec?.has("maxCount") == true) rec.optInt("maxCount").toString() else "") }
-    var recMonthlyDays by remember {
+    var recInterval by remember(taskKey) { mutableStateOf((rec?.optInt("interval", 1) ?: 1).toString()) }
+    var recEnd by remember(taskKey) { mutableStateOf(rec?.optNonNullString("endDate").orEmpty()) }
+    var recMax by remember(taskKey) {
+        mutableStateOf(if (rec != null && rec.has("maxCount") && !rec.isNull("maxCount")) rec.optInt("maxCount").toString() else "")
+    }
+    var recMonthlyDays by remember(taskKey) {
         mutableStateOf(
             rec?.optJSONArray("monthlyDays")?.let { arr ->
                 (0 until arr.length()).joinToString(",") { arr.getInt(it).toString() }
             }.orEmpty()
         )
     }
-    var recMonthlyWds by remember {
+    var recMonthlyWds by remember(taskKey) {
         mutableStateOf(
             rec?.optJSONArray("monthlyWeekdays")?.let { arr ->
                 (0 until arr.length()).mapNotNull { i ->
@@ -2937,7 +3052,7 @@ private fun EditTask(
                 )
             }
         }
-        Field("YYYY-MM-DD|ГГГГ-ММ-ДД", b.optString("day")) { set("day", it) }
+        Field("YYYY-MM-DD|ГГГГ-ММ-ДД", b.optNonNullString("day")) { set("day", it) }
         Strip {
             listOf("inbox", "today", "tomorrow").forEachIndexed { i, d ->
                 TextButton(
@@ -2947,16 +3062,16 @@ private fun EditTask(
                 ) { Text(if (i == 0) text("No date|Без даты") else label(d)) }
             }
         }
-        Field("Time HH:mm|Время ЧЧ:ММ", b.optString("time")) { set("time", it) }
-        Field("Timezone (optional)|Часовой пояс (опционально)", b.optString("zone")) { set("zone", it) }
+        Field("Time HH:mm|Время ЧЧ:ММ", b.optNonNullString("time")) { set("time", it) }
+        Field("Timezone (optional)|Часовой пояс (опционально)", b.optNonNullString("zone")) { set("zone", it) }
 
         val existingRems: List<Int> =
             b.optJSONArray("reminders")?.let { arr ->
                 (0 until arr.length()).map { arr.optInt(it) }.filter { it in 0..5_256_000 }
-            } ?: listOfNotNull(b.optString("offset").toIntOrNull()?.takeIf { it in 0..5_256_000 })
-        var days by remember { mutableStateOf("") }
-        var hrs by remember { mutableStateOf("") }
-        var mins by remember { mutableStateOf("") }
+            } ?: listOfNotNull(b.optNonNullString("offset").toIntOrNull()?.takeIf { it in 0..5_256_000 })
+        var days by remember(taskKey) { mutableStateOf("") }
+        var hrs by remember(taskKey) { mutableStateOf("") }
+        var mins by remember(taskKey) { mutableStateOf("") }
         Text(text("Remind me before|Напомнить за"))
         if (existingRems.isNotEmpty()) {
             Strip {
@@ -3027,21 +3142,39 @@ private fun EditTask(
         }
 
         // Full Recurrence
-        val activeFreq = if (b.optBoolean("daily")) b.optJSONObject("recurrence")?.optString("freq")?.ifBlank { null } ?: b.optString("repeat").ifBlank { "daily" } else ""
+        val activeFreq = if (b.optBoolean("daily")) b.optJSONObject("recurrence")?.optNonNullString("freq")?.ifBlank { null } ?: b.optNonNullString("repeat").ifBlank { "daily" } else ""
         Strip {
             listOf("" to "Once|Один раз", "daily" to "Daily|Ежедневно", "weekly" to "Weekly|Еженедельно", "monthly" to "Monthly|Ежемесячно", "yearly" to "Yearly|Ежегодно").forEach { (period, caption) ->
                 FilterChip(
                     activeFreq == period,
                     {
-                        set("repeat", period)
-                        set("daily", period != "")
+                        val next = b.copyJson().put("repeat", period).put("daily", period != "")
                         if (period == "") {
-                            b = b.copyJson().apply { remove("recurrence") }
+                            next.remove("recurrence")
+                            recInterval = "1"
+                            recEnd = ""
+                            recMax = ""
+                            recMonthlyDays = ""
+                            recMonthlyWds = ""
                         } else {
-                            val r = b.optJSONObject("recurrence")?.copyJson() ?: JSONObject().put("mode", "scheduled").put("interval", 1)
+                            val r = next.optJSONObject("recurrence")?.copyJson() ?: JSONObject().put("mode", "scheduled").put("interval", 1)
                             r.put("freq", period)
-                            set("recurrence", r)
+                            if (period == "daily") {
+                                r.remove("byWeekday"); r.remove("monthlyMode"); r.remove("nth"); r.remove("weekday")
+                                r.remove("monthlyDays"); r.remove("monthlyWeekdays"); r.remove("byMonth")
+                                recMonthlyDays = ""; recMonthlyWds = ""
+                            } else if (period == "weekly") {
+                                r.remove("monthlyMode"); r.remove("nth"); r.remove("weekday")
+                                r.remove("monthlyDays"); r.remove("monthlyWeekdays"); r.remove("byMonth")
+                                recMonthlyDays = ""; recMonthlyWds = ""
+                            } else if (period == "monthly") {
+                                r.remove("byWeekday"); r.remove("byMonth")
+                            } else if (period == "yearly") {
+                                r.remove("byWeekday"); r.remove("monthlyMode"); r.remove("nth"); r.remove("weekday")
+                            }
+                            next.put("recurrence", r)
                         }
+                        b = next
                     },
                     { Text(text(caption)) },
                 )
@@ -3072,8 +3205,24 @@ private fun EditTask(
             if (activeFreq == "monthly") {
                 val mm = curRec.optString("monthlyMode", "day_of_month")
                 Strip {
-                    FilterChip(mm == "day_of_month", { set("recurrence", curRec.copyJson().put("monthlyMode", "day_of_month")) }, { Text(text("Day of month|Число месяца")) })
-                    FilterChip(mm == "last_day", { set("recurrence", curRec.copyJson().put("monthlyMode", "last_day")) }, { Text(text("Last day|Последний день")) })
+                    FilterChip(
+                        mm == "day_of_month",
+                        {
+                            val nr = curRec.copyJson().put("monthlyMode", "day_of_month")
+                            nr.remove("nth"); nr.remove("weekday")
+                            set("recurrence", nr)
+                        },
+                        { Text(text("Day of month|Число месяца")) },
+                    )
+                    FilterChip(
+                        mm == "last_day",
+                        {
+                            val nr = curRec.copyJson().put("monthlyMode", "last_day")
+                            nr.remove("nth"); nr.remove("weekday")
+                            set("recurrence", nr)
+                        },
+                        { Text(text("Last day|Последний день")) },
+                    )
                     FilterChip(mm == "nth_weekday", { set("recurrence", curRec.copyJson().put("monthlyMode", "nth_weekday").put("nth", curRec.optInt("nth", 1)).put("weekday", curRec.optString("weekday", "MO").ifBlank { "MO" })) }, { Text(text("Nth weekday|День недели по счёту")) })
                 }
                 if (mm == "nth_weekday") {
@@ -3124,9 +3273,9 @@ private fun EditTask(
         }
 
         // Parent link / searchable reparent selector
-        val parentTaskId = b.optString("parent")
-        var reparentQuery by remember(b.optString("id")) { mutableStateOf("") }
-        val myDescs = remember(b.optString("id"), state) { descendantIds(state, b.optString("id")) }
+        val parentTaskId = b.optNonNullString("parent")
+        var reparentQuery by remember(taskKey) { mutableStateOf("") }
+        val myDescs = remember(taskKey, state) { descendantIds(state, b.optString("id")) }
         val reparentCandidates =
             state.rows("tasks")
                 .filter {
@@ -3166,7 +3315,7 @@ private fun EditTask(
         }
 
         // Full-fledged child tasks
-        var child by remember { mutableStateOf("") }
+        var child by remember(taskKey) { mutableStateOf("") }
         val children = childTasks(state, b.optString("id"))
         Text(text("Subtasks|Подзадачи"), fontWeight = FontWeight.Medium)
         children.forEach { item ->
@@ -3174,11 +3323,12 @@ private fun EditTask(
                 Checkbox(
                     item.optBoolean("done"),
                     { done -> onToggleChild(item, done) },
+                    enabled = !(item.optBoolean("done") && item.optBoolean("daily")),
                 )
                 Text(
                     buildString {
                         append(item.optString("title"))
-                        if (item.optString("day").isNotEmpty()) append(" · ${item.optString("day")}")
+                        if (item.optNonNullString("day").isNotEmpty()) append(" · ${item.optNonNullString("day")}")
                     },
                     Modifier.weight(1f).clickable { onOpenTask(item) },
                 )
@@ -3260,7 +3410,7 @@ private fun EditTask(
             ) { Text("+") }
         }
 
-        val compAt = b.optString("completedAt")
+        val compAt = b.optNonNullString("completedAt")
         val compCnt = b.optInt("completedCount", 0)
         if (compAt.isNotBlank() || compCnt > 0) {
             val compParts =
@@ -3271,26 +3421,44 @@ private fun EditTask(
             Text(compParts.joinToString(" · "), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
         }
 
-        val zoneVal = b.optString("zone").trim()
+        val dayVal = b.optNonNullString("day")
+        val timeVal = b.optNonNullString("time")
+        val zoneVal = b.optNonNullString("zone").trim()
         val zoneValid =
             zoneVal.isEmpty() ||
-                (zoneVal.length <= 64 && zoneVal.all { it.isLetterOrDigit() || it in "_+-/" })
+                (zoneVal.length <= 64 &&
+                    zoneVal.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "_+-/" } &&
+                    runCatching { ZoneId.of(zoneVal) }.isSuccess)
+        val timeValid =
+            timeVal.isEmpty() || timeVal.matches(Regex("""^([01]\d|2[0-3]):[0-5]\d$"""))
+        val recDaily = b.optBoolean("daily")
+        val recMaxParsed = recMax.trim().takeIf { it.isNotEmpty() }?.toIntOrNull()
+        val recIntParsed = recInterval.trim().takeIf { it.isNotEmpty() }?.toIntOrNull()
+        val recValid =
+            !recDaily ||
+                ((recInterval.isBlank() || (recIntParsed != null && recIntParsed in 1..365)) &&
+                    (recEnd.isBlank() || recEnd.trim().realDate() != null) &&
+                    (recMax.isBlank() || (recMaxParsed != null && recMaxParsed in 1..10_000)) &&
+                    (activeFreq !in listOf("monthly", "yearly") ||
+                        ((recMonthlyDays.isBlank() || parseMonthlyDaysInput(recMonthlyDays) != null) &&
+                            (recMonthlyWds.isBlank() || parseMonthlyWeekdaysInput(recMonthlyWds) != null))))
         val enabled =
             b.optString("title").isNotBlank() &&
-                (b.optString("day") == "" || b.optString("day").realDate() != null) &&
-                (!b.optBoolean("daily") || b.optString("day") != "") &&
-                (b.optString("time") == "" || runCatching { LocalTime.parse(b.optString("time")) }.isSuccess) &&
-                zoneValid
+                (dayVal == "" || dayVal.realDate() != null) &&
+                (!recDaily || dayVal != "") &&
+                timeValid &&
+                zoneValid &&
+                recValid
         Strip {
             Button(
                 onClick = {
                     val out = b.copyJson()
                     if (zoneVal.isEmpty()) out.remove("zone") else out.put("zone", zoneVal)
                     if (out.optBoolean("daily")) {
-                        val r = out.optJSONObject("recurrence")?.copyJson() ?: JSONObject().put("mode", "scheduled").put("freq", out.optString("repeat").ifBlank { "daily" })
-                        r.put("interval", (recInterval.toIntOrNull() ?: 1).coerceIn(1, 365))
-                        if (recEnd.realDate() != null) r.put("endDate", recEnd.trim()) else r.remove("endDate")
-                        recMax.toIntOrNull()?.takeIf { it > 0 }?.let { r.put("maxCount", it) } ?: r.remove("maxCount")
+                        val r = out.optJSONObject("recurrence")?.copyJson() ?: JSONObject().put("mode", "scheduled").put("freq", out.optNonNullString("repeat").ifBlank { "daily" })
+                        r.put("interval", (recIntParsed ?: 1).coerceIn(1, 365))
+                        if (recEnd.isNotBlank() && recEnd.trim().realDate() != null) r.put("endDate", recEnd.trim()) else r.remove("endDate")
+                        recMaxParsed?.takeIf { it in 1..10_000 }?.let { r.put("maxCount", it) } ?: r.remove("maxCount")
                         val freqNow = r.optString("freq")
                         if (freqNow == "monthly" || freqNow == "yearly") {
                             val parsedDays = parseMonthlyDaysInput(recMonthlyDays)
@@ -3302,8 +3470,8 @@ private fun EditTask(
                         }
                         out.put("recurrence", r)
                     }
-                    if (t.optString("day") != out.optString("day") || t.optString("repeat") != out.optString("repeat")) {
-                        out.put("anchorDay", out.optString("day").realDate()?.dayOfMonth ?: 1)
+                    if (t.optNonNullString("day") != out.optNonNullString("day") || t.optNonNullString("repeat") != out.optNonNullString("repeat")) {
+                        out.put("anchorDay", out.optNonNullString("day").realDate()?.dayOfMonth ?: 1)
                     }
                     save(out)
                 },

@@ -24,6 +24,7 @@ class ReminderRescheduler : BroadcastReceiver() {
             try {
                 planSync(appCtx)
                 rescheduleAll(appCtx)
+            } catch (_: Exception) {
             } finally {
                 pending.finish()
             }

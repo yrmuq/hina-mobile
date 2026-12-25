@@ -53,10 +53,16 @@ class DirectSync : Service() {
         try {
             startForeground(4701, note)
         } catch (e: SecurityException) {
+            PushManager.setStatus(applicationContext, "error")
+            stopSelf()
+            return START_NOT_STICKY
+        } catch (e: IllegalStateException) {
+            PushManager.setStatus(applicationContext, "error")
             stopSelf()
             return START_NOT_STICKY
         }
         running.value = true
+        PushManager.setStatus(applicationContext, "active")
         worker.launch {
             val store = Store(applicationContext)
             var remaining = 0

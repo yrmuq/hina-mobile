@@ -40,9 +40,9 @@ private fun readBounded(stream: InputStream): ByteArray {
 }
 
 internal fun photoRequest(s: JSONObject, path: String, bytes: ByteArray? = null): ByteArray {
-    val conn =
-        URL(s.getString("host").trimEnd('/') + "/api/v1/" + path).openConnection()
-            as HttpsURLConnection
+    val url = URL(s.getString("host").trimEnd('/') + "/api/v1/" + path)
+    require(url.protocol.equals("https", ignoreCase = true))
+    val conn = url.openConnection() as HttpsURLConnection
     try {
         conn.instanceFollowRedirects = false
         conn.connectTimeout = 10000
@@ -55,7 +55,9 @@ internal fun photoRequest(s: JSONObject, path: String, bytes: ByteArray? = null)
             conn.setFixedLengthStreamingMode(bytes.size)
             conn.outputStream.use { it.write(bytes) }
         }
-        check(conn.responseCode == 200)
+        val code = conn.responseCode
+        if (code == 404) throw FileNotFoundException("HTTP 404")
+        check(code == 200)
         return conn.inputStream.use(::readBounded)
     } finally {
         conn.disconnect()
@@ -68,12 +70,13 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
     val scope = rememberCoroutineScope()
     val store = remember { Store(ctx.applicationContext) }
     val profile = state.getString("id")
+    val taskId = task.optString("id")
     val list = task.rows("images")
     val local = state.optString("id") == "local"
-    var message by remember { mutableStateOf("") }
-    var link by remember { mutableStateOf("") }
+    var message by remember(profile, taskId) { mutableStateOf("") }
+    var link by remember(profile, taskId) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var fullViewUploadId by remember { mutableStateOf<String?>(null) }
+    var fullViewUploadId by remember(profile, taskId) { mutableStateOf<String?>(null) }
     val directory = File(ctx.filesDir, "pictures")
     fun import(read: () -> ByteArray) {
         if (busy) return
@@ -114,7 +117,8 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                     ctx.contentResolver.openInputStream(uri)!!.use(::readBounded)
                 }
         }
-    val cameraFile = File(File(ctx.cacheDir, "hina-camera").apply { mkdirs() }, "capture.jpg")
+    val cameraDir = File(ctx.cacheDir, "hina-camera")
+    val cameraFile = File(cameraDir, "capture.jpg")
     val camera =
         rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
             if (ok)
@@ -134,6 +138,7 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
         TextButton(
             {
                 runCatching {
+                        cameraDir.mkdirs()
                         cameraFile.delete()
                         camera.launch(
                             androidx.core.content.FileProvider.getUriForFile(
@@ -152,6 +157,13 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
         if (busy) CircularProgressIndicator()
     }
     if (message != "") Text(message)
+    val trimmedLink = link.trim()
+    val validLink =
+        runCatching {
+                val u = java.net.URI(trimmedLink)
+                u.scheme.equals("https", ignoreCase = true) && !u.host.isNullOrBlank() && u.userInfo == null
+            }
+            .getOrDefault(false)
     OutlinedTextField(
         link,
         { link = it },
@@ -160,10 +172,10 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
         trailingIcon = {
             TextButton(
                 {
-                    change(JSONArray(list + JSONObject().put("url", link)))
+                    change(JSONArray(list + JSONObject().put("url", trimmedLink)))
                     link = ""
                 },
-                enabled = link.startsWith("https://"),
+                enabled = !busy && validLink,
             ) {
                 Text("+")
             }
@@ -173,7 +185,7 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
         list.forEachIndexed { i, p ->
             Column(Modifier.width(150.dp)) {
                 val image by
-                    produceState<Bitmap?>(null, p.toString()) {
+                    produceState<Bitmap?>(null, profile, local, p.toString()) {
                         value =
                             withContext(Dispatchers.IO) {
                                 runCatching {
@@ -189,22 +201,22 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                                                                 )
                                                                 .toString(),
                                                         )
-                                                        .readBytes()
+                                                        .inputStream()
+                                                        .use(::readBounded)
                                                 !local && p.has("uploadId") -> {
                                                     val uid =
                                                         java.util.UUID.fromString(
                                                                 p.getString("uploadId")
                                                             )
                                                             .toString()
-                                                    runCatching {
-                                                            store.picture(
-                                                                profile,
-                                                                "images/$uid?thumb=1",
-                                                            )
-                                                        }
-                                                        .getOrElse {
-                                                            store.picture(profile, "images/$uid")
-                                                        }
+                                                    try {
+                                                        store.picture(
+                                                            profile,
+                                                            "images/$uid?thumb=1",
+                                                        )
+                                                    } catch (_: FileNotFoundException) {
+                                                        store.picture(profile, "images/$uid")
+                                                    }
                                                 }
                                                 else -> return@runCatching null
                                             }
@@ -252,22 +264,24 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
     }
     val previewId = fullViewUploadId
     if (previewId != null) {
-        val fullBitmap by
-            produceState<Bitmap?>(null, previewId) {
+        val fullResult by
+            produceState<Pair<Boolean, Bitmap?>>(false to null, profile, previewId) {
                 value =
                     withContext(Dispatchers.IO) {
-                        runCatching {
-                                val bytes = store.picture(profile, "images/$previewId")
-                                val opts =
-                                    BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                                require(opts.outWidth.toLong() * opts.outHeight in 1..64000000L)
-                                opts.inJustDecodeBounds = false
-                                opts.inSampleSize =
-                                    maxOf(1, opts.outWidth / 1600, opts.outHeight / 1600)
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                            }
-                            .getOrNull()
+                        val bmp =
+                            runCatching {
+                                    val bytes = store.picture(profile, "images/$previewId")
+                                    val opts =
+                                        BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                    require(opts.outWidth.toLong() * opts.outHeight in 1..64000000L)
+                                    opts.inJustDecodeBounds = false
+                                    opts.inSampleSize =
+                                        maxOf(1, opts.outWidth / 1600, opts.outHeight / 1600)
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                }
+                                .getOrNull()
+                        true to bmp
                     }
             }
         Dialog(onDismissRequest = { fullViewUploadId = null }) {
@@ -276,7 +290,7 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val bmp = fullBitmap
+                    val (loaded, bmp) = fullResult
                     if (bmp != null) {
                         Image(
                             bmp.asImageBitmap(),
@@ -284,11 +298,21 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp),
                         )
-                    } else {
+                    } else if (!loaded) {
                         Box(
                             modifier = Modifier.fillMaxWidth().height(180.dp),
                             contentAlignment = androidx.compose.ui.Alignment.Center,
                         ) { CircularProgressIndicator() }
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = androidx.compose.ui.Alignment.Center,
+                        ) {
+                            Text(
+                                text("Failed to load image|Не удалось загрузить изображение"),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),

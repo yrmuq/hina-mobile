@@ -33,6 +33,10 @@ fun JSONArray.rows() = List(length()) { getJSONObject(it) }
 
 fun JSONObject.rows(key: String) = optJSONArray(key)?.rows().orEmpty()
 
+/** Android libcore's `optString` returns literal `"null"` for `JSONObject.NULL`. */
+fun JSONObject.optNonNullString(key: String, default: String = ""): String =
+    if (isNull(key)) default else optString(key, default)
+
 fun newSeed(): String {
     val r = SecureRandom()
     return (1..32).map { "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[r.nextInt(32)] }.joinToString("")
@@ -75,7 +79,17 @@ fun apiCall(
             c.doOutput = true
             c.outputStream.use { it.write(data.toString().toByteArray()) }
         }
-        if (c.responseCode !in 200..299) error("HTTP " + c.responseCode)
+        if (c.responseCode !in 200..299) {
+            val errDetail =
+                runCatching {
+                    val raw = c.errorStream?.bufferedReader()?.use { it.readText().take(512) }.orEmpty()
+                    val j = if (raw.isNotBlank()) JSONObject(raw) else null
+                    val code = j?.optNonNullString("code").orEmpty()
+                    val slug = j?.optNonNullString("error").orEmpty()
+                    listOfNotNull(code.ifBlank { null }, slug.ifBlank { null }).joinToString(" ")
+                }.getOrDefault("")
+            error(if (errDetail.isNotEmpty()) "HTTP ${c.responseCode} · $errDetail" else "HTTP ${c.responseCode}")
+        }
         val body = c.inputStream.bufferedReader().use { it.readText() }
         return if (body.isBlank()) JSONObject() else JSONObject(body)
     } finally {
@@ -85,12 +99,12 @@ fun apiCall(
 
 internal fun hasDeletedAncestor(state: JSONObject, task: JSONObject): Boolean {
     val byId = state.rows("tasks").associateBy { it.optString("id") }
-    var cur = task.optString("parent")
+    var cur = task.optNonNullString("parent")
     repeat(64) {
         if (cur.isEmpty()) return false
         val p = byId[cur] ?: return false
         if (p.optBoolean("deleted")) return true
-        cur = p.optString("parent")
+        cur = p.optNonNullString("parent")
     }
     return false
 }
@@ -98,8 +112,8 @@ internal fun hasDeletedAncestor(state: JSONObject, task: JSONObject): Boolean {
 internal fun childTasks(state: JSONObject, parentId: String): List<JSONObject> {
     if (parentId.isEmpty()) return emptyList()
     return state.rows("tasks")
-        .filter { it.optString("parent") == parentId && !it.optBoolean("deleted") }
-        .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("day") }, { it.optString("title") }))
+        .filter { it.optNonNullString("parent") == parentId && !it.optBoolean("deleted") }
+        .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optNonNullString("day") }, { it.optString("title") }))
 }
 
 internal fun migrateInlineSubtasks(state: JSONObject) {
@@ -122,7 +136,7 @@ internal fun migrateInlineSubtasks(state: JSONObject) {
                 localIds.add(cid)
                 val title = item.optString("title").trim()
                 if (title.isEmpty()) continue
-                val rawPar = item.optString("parent")
+                val rawPar = item.optNonNullString("parent")
                 val par = if (rawPar.isNotEmpty() && rawPar in localIds) rawPar else rootId
                 val child =
                     JSONObject()
@@ -256,6 +270,8 @@ class Store(private val ctx: Context) {
                 if (serverId.isNotBlank()) state.put("serverId", serverId)
                 if (result.has("recoveryCodes")) {
                     state.put("lastRecoveryCodes", result.getJSONArray("recoveryCodes"))
+                } else {
+                    state.remove("lastRecoveryCodes")
                 }
                 credentials(state, result)
                 save(id, state)
@@ -486,6 +502,7 @@ class Store(private val ctx: Context) {
         }
         return serial.withLock {
             val cur = current()
+            if (cur.getString("id") != s.getString("id")) return@withLock cur
             val toDrop =
                 cur.rows("tasks")
                     .filter { it.optBoolean("deleted") || hasDeletedAncestor(cur, it) }
@@ -502,14 +519,17 @@ class Store(private val ctx: Context) {
     }
 
     suspend fun purgeTrashItem(taskId: String): JSONObject {
-        network.withLock {
-            val s = authorized()
-            if (s.getString("id") != "local") {
-                apiCall(s.getString("host"), "DELETE", "trash/$taskId", null, s.getString("token"))
+        val s =
+            network.withLock {
+                val authState = authorized()
+                if (authState.getString("id") != "local") {
+                    apiCall(authState.getString("host"), "DELETE", "trash/$taskId", null, authState.getString("token"))
+                }
+                authState
             }
-        }
         return serial.withLock {
             val cur = current()
+            if (cur.getString("id") != s.getString("id")) return@withLock cur
             val rows = cur.rows("tasks")
             val toDrop = mutableSetOf(taskId)
             val queue = ArrayDeque<String>()
@@ -518,7 +538,7 @@ class Store(private val ctx: Context) {
                 val pid = queue.removeFirst()
                 rows.forEach { t ->
                     val tid = t.optString("id")
-                    if (tid.isNotEmpty() && t.optString("parent") == pid && toDrop.add(tid)) {
+                    if (tid.isNotEmpty() && t.optNonNullString("parent") == pid && toDrop.add(tid)) {
                         queue.add(tid)
                     }
                 }
@@ -532,20 +552,23 @@ class Store(private val ctx: Context) {
     }
 
     suspend fun restoreProject(projectId: String): JSONObject {
-        network.withLock {
-            val s = authorized()
-            if (s.getString("id") != "local") {
-                apiCall(
-                    s.getString("host"),
-                    "POST",
-                    "projects/$projectId/restore",
-                    JSONObject(),
-                    s.getString("token"),
-                )
+        val s =
+            network.withLock {
+                val authState = authorized()
+                if (authState.getString("id") != "local") {
+                    apiCall(
+                        authState.getString("host"),
+                        "POST",
+                        "projects/$projectId/restore",
+                        JSONObject(),
+                        authState.getString("token"),
+                    )
+                }
+                authState
             }
-        }
         return serial.withLock {
             val cur = current()
+            if (cur.getString("id") != s.getString("id")) return@withLock cur
             val projs =
                 cur.rows("projects").map { p ->
                     if (p.optString("id") == projectId) p.copyJson().put("deleted", false) else p
@@ -580,16 +603,29 @@ class Store(private val ctx: Context) {
             val locDate = findBound(loc, "date")
             val acctInbox = findBound(acct, "inbox")
             val acctDate = findBound(acct, "date")
+            if (acctInbox.isEmpty()) return@withLock 0 to 0
             val projMap = mutableMapOf<String, String>()
             projMap[locInbox] = acctInbox
-            projMap[locDate] = acctDate
-            val customProjs =
+            projMap[locDate] = acctDate.ifEmpty { acctInbox }
+            val unsortedCustom =
                 locProjs.filter {
                     !it.optBoolean("deleted") &&
                         it.optString("name") !in setOf("inbox", "date") &&
                         it.optString("id") !in setOf(locInbox, locDate)
                 }
-            customProjs.forEach { projMap[it.optString("id")] = uuid() }
+            unsortedCustom.forEach { projMap[it.optString("id")] = uuid() }
+            val locProjById = locProjs.associateBy { it.optString("id") }
+            fun projDepth(p: JSONObject): Int {
+                var d = 0
+                var cur = p.optNonNullString("parent")
+                repeat(64) {
+                    if (cur.isEmpty()) return d
+                    d++
+                    cur = locProjById[cur]?.optNonNullString("parent").orEmpty()
+                }
+                return d
+            }
+            val customProjs = unsortedCustom.sortedBy { projDepth(it) }
             val newProjsArr = acct.getJSONArray("projects")
             val createArr = acct.getJSONArray("create")
             var ap = 0
@@ -597,9 +633,10 @@ class Store(private val ctx: Context) {
                 val copy = p.copyJson()
                 val newId = projMap[copy.optString("id")] ?: continue
                 copy.put("id", newId)
-                val oldPar = copy.optString("parent")
+                val oldPar = copy.optNonNullString("parent")
                 if (oldPar.isNotEmpty() && oldPar in projMap) copy.put("parent", projMap[oldPar])
                 else copy.remove("parent")
+                if (copy.optNonNullString("sortOrder").isEmpty()) copy.put("sortOrder", "n")
                 newProjsArr.put(copy)
                 createArr.put(copy)
                 ap++
@@ -609,11 +646,11 @@ class Store(private val ctx: Context) {
             val byId = liveTasks.associateBy { it.optString("id") }
             fun depthOf(t: JSONObject): Int {
                 var d = 0
-                var cur = t.optString("parent")
+                var cur = t.optNonNullString("parent")
                 repeat(64) {
                     if (cur.isEmpty()) return d
                     d++
-                    cur = byId[cur]?.optString("parent").orEmpty()
+                    cur = byId[cur]?.optNonNullString("parent").orEmpty()
                 }
                 return d
             }
@@ -625,18 +662,68 @@ class Store(private val ctx: Context) {
                 val copy = t.copyJson()
                 copy.put("id", taskMap[copy.optString("id")] ?: uuid())
                 copy.put("project", projMap[copy.optString("project")] ?: acctInbox)
-                val oldPar = copy.optString("parent")
+                val oldPar = copy.optNonNullString("parent")
                 if (oldPar.isNotEmpty() && oldPar in taskMap) copy.put("parent", taskMap[oldPar])
                 else copy.remove("parent")
                 copy.remove("rev")
                 copy.remove("successor")
                 copy.remove("comments")
+                copy.optJSONArray("images")?.let { imgs ->
+                    val migratedImgs = JSONArray()
+                    for (i in 0 until imgs.length()) {
+                        val im = imgs.optJSONObject(i) ?: continue
+                        when {
+                            im.has("staged") -> {
+                                runCatching {
+                                    val bytes = staged("local", im.getString("staged"))
+                                    val newId = uuid()
+                                    val file = java.io.File(ctx.filesDir, "pictures").apply { mkdirs() }.resolve(newId)
+                                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                                    cipher.init(Cipher.ENCRYPT_MODE, key)
+                                    cipher.updateAAD("$acctId|$newId".toByteArray())
+                                    file.outputStream().use { out ->
+                                        out.write(cipher.iv)
+                                        out.write(cipher.doFinal(bytes))
+                                    }
+                                    migratedImgs.put(JSONObject().put("staged", newId))
+                                }
+                            }
+                            im.has("local") -> {
+                                runCatching {
+                                    val lid = UUID.fromString(im.getString("local")).toString()
+                                    val f = java.io.File(ctx.filesDir, "pictures/$lid")
+                                    val bytes = f.readBytes()
+                                    if (bytes.size <= 8 * 1024 * 1024) {
+                                        val newId = uuid()
+                                        val file = java.io.File(ctx.filesDir, "pictures").apply { mkdirs() }.resolve(newId)
+                                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                                        cipher.init(Cipher.ENCRYPT_MODE, key)
+                                        cipher.updateAAD("$acctId|$newId".toByteArray())
+                                        file.outputStream().use { out ->
+                                            out.write(cipher.iv)
+                                            out.write(cipher.doFinal(bytes))
+                                        }
+                                        migratedImgs.put(JSONObject().put("staged", newId))
+                                    }
+                                }
+                            }
+                            else -> migratedImgs.put(im)
+                        }
+                    }
+                    copy.put("images", migratedImgs)
+                }
                 tasksArr.put(copy)
                 pendingArr.put(JSONObject().put("mutation", uuid()).put("body", copy))
                 at++
             }
             if (acctProjs.isEmpty() && ap == 0 && at == 0) return@withLock 0 to 0
             save(acctId, acct)
+            // Clear migrated items from local profile so repeated migration does not duplicate them.
+            val locKeepProjs = locProjs.filter { it.optString("id") in setOf(locInbox, locDate) || it.optString("name") in setOf("inbox", "date") }
+            val locDropTasks = liveTasks.map { it.optString("id") }.toSet()
+            val locKeepTasks = loc.rows("tasks").filterNot { it.optString("id") in locDropTasks }
+            loc.put("projects", JSONArray(locKeepProjs)).put("tasks", JSONArray(locKeepTasks))
+            save("local", loc)
             ap to at
         }
 
@@ -648,6 +735,7 @@ class Store(private val ctx: Context) {
             }
             serial.withLock {
                 val cur = current()
+                if (cur.getString("id") != s.getString("id")) return@withLock cur
                 val projs = cur.rows("projects").map { p ->
                     if (p.optString("id") == projectId) {
                         val copy = p.copyJson()
@@ -669,13 +757,25 @@ class Store(private val ctx: Context) {
             }
             serial.withLock {
                 val cur = current()
-                val projs =
-                    cur.rows("projects").map { p ->
-                        if (p.optString("id") == projectId || p.optString("parent") == projectId) {
-                            p.copyJson().put("deleted", true)
-                        } else p
+                if (cur.getString("id") != s.getString("id")) return@withLock cur
+                val allProjs = cur.rows("projects")
+                val dropProjs = mutableSetOf(projectId)
+                while (true) {
+                    val before = dropProjs.size
+                    allProjs.forEach { p ->
+                        if (p.optNonNullString("parent") in dropProjs) dropProjs.add(p.optString("id"))
                     }
-                cur.put("projects", JSONArray(projs))
+                    if (dropProjs.size == before) break
+                }
+                val projs =
+                    allProjs.map { p ->
+                        if (p.optString("id") in dropProjs) p.copyJson().put("deleted", true) else p
+                    }
+                val tasks =
+                    cur.rows("tasks").map { t ->
+                        if (t.optString("project") in dropProjs) t.copyJson().put("deleted", true) else t
+                    }
+                cur.put("projects", JSONArray(projs)).put("tasks", JSONArray(tasks))
                 save(cur.getString("id"), cur)
                 cur
             }
@@ -689,6 +789,7 @@ class Store(private val ctx: Context) {
             }
             serial.withLock {
                 val cur = current()
+                if (cur.getString("id") != s.getString("id")) return@withLock cur
                 val prefs = cur.optJSONObject("preferences")?.copyJson() ?: JSONObject()
                 patch.keys().forEach { k -> prefs.put(k, patch.get(k)) }
                 cur.put("preferences", prefs)
@@ -708,7 +809,7 @@ class Store(private val ctx: Context) {
             val cascadeEdits = mutableListOf<Pair<JSONObject, JSONObject>>()
 
             if (!project) {
-                val parId = item.optString("parent")
+                val parId = item.optNonNullString("parent")
                 if (parId.isEmpty()) {
                     item.remove("parent")
                 } else {
@@ -734,7 +835,7 @@ class Store(private val ctx: Context) {
                     while (stack.isNotEmpty()) {
                         val cur = stack.removeLast()
                         rows.forEach { r ->
-                            if (r.optString("parent") == cur) {
+                            if (r.optNonNullString("parent") == cur) {
                                 val cid = r.optString("id")
                                 if (seen.add(cid)) {
                                     descIds.add(cid)
@@ -761,12 +862,14 @@ class Store(private val ctx: Context) {
                 profile == "local" &&
                     !project &&
                     item.optBoolean("daily") &&
+                    !item.optBoolean("deleted") &&
                     item.optBoolean("done") &&
-                    before?.optBoolean("done") != true
+                    before?.optBoolean("done") != true &&
+                    item.optNonNullString("day").isNotEmpty()
             ) {
                 val nextDate = nextAfterCompletion(item, java.time.LocalDate.now())
                 if (nextDate != null) {
-                    val due = java.time.LocalDate.parse(item.getString("day"))
+                    val due = java.time.LocalDate.parse(item.optNonNullString("day"))
                     val anchor = item.optInt("anchorDay", due.dayOfMonth)
                     val succId = uuid()
                     val occurrence =
@@ -776,9 +879,12 @@ class Store(private val ctx: Context) {
                             .put("done", false)
                             .put("anchorDay", anchor)
                     occurrence.remove("comments")
-                    val prevCount = occurrence.optInt("completedCount", 0) + 1
-                    occurrence.put("completedCount", prevCount)
-                    occurrence.optJSONObject("recurrence")?.put("completedCount", prevCount)
+                    val prevTop = occurrence.optInt("completedCount", 0)
+                    occurrence.put("completedCount", prevTop + 1)
+                    occurrence.optJSONObject("recurrence")?.let { rec ->
+                        val prevRec = if (rec.has("completedCount") && !rec.isNull("completedCount")) rec.optInt("completedCount", prevTop) else prevTop
+                        rec.put("completedCount", prevRec + 1)
+                    }
                     // Clone non-deleted descendant child tasks onto the successor occurrence.
                     val origRoot = item.optString("id")
                     val idMap = mutableMapOf(origRoot to succId)
@@ -789,7 +895,7 @@ class Store(private val ctx: Context) {
                         val curPar = q.removeFirst()
                         val newPar = idMap[curPar] ?: continue
                         rows
-                            .filter { it.optString("parent") == curPar && !it.optBoolean("deleted") }
+                            .filter { it.optNonNullString("parent") == curPar && !it.optBoolean("deleted") }
                             .forEach { child ->
                                 val oldCid = child.optString("id")
                                 if (oldCid !in idMap) {
@@ -809,12 +915,16 @@ class Store(private val ctx: Context) {
                             }
                     }
                     rows = rows + occurrence + cloned
-                    schedule(ctx, profile, occurrence)
+                    val defaultTime =
+                        s.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
+                            ?: "09:00"
+                    schedule(ctx, profile, occurrence, defaultTime)
                 }
             }
             if (profile != "local") {
                 if (project) s.getJSONArray("create").put(item)
                 else {
+                    // Server cascades move/trash/restore atomically; queueing separate child mutations causes 409.
                     val pend = s.getJSONArray("pending")
                     pend.put(
                         JSONObject()
@@ -822,14 +932,6 @@ class Store(private val ctx: Context) {
                             .put("base", before)
                             .put("mutation", uuid())
                     )
-                    cascadeEdits.forEach { (cb, ce) ->
-                        pend.put(
-                            JSONObject()
-                                .put("body", ce)
-                                .put("base", cb)
-                                .put("mutation", uuid())
-                        )
-                    }
                 }
             }
             s.put(list, JSONArray(listOf(item) + rows.filter { it["id"] != item["id"] }))
@@ -841,7 +943,7 @@ class Store(private val ctx: Context) {
     fun countImportDuplicates(state: JSONObject, preview: Preview): Int {
         val existingIds = state.rows("tasks").map { it.optString("id") }.toSet()
         val existingUids =
-            state.rows("tasks").mapNotNull { it.optString("icsUid").takeIf(String::isNotEmpty) }.toMutableSet()
+            state.rows("tasks").mapNotNull { it.optNonNullString("icsUid").takeIf(String::isNotEmpty) }.toMutableSet()
         val profile = state.optString("id")
         val items = if (preview.lists.isNotEmpty()) preview.lists.flatMap { it.tasks } else preview.tasks
         var dups = 0
@@ -858,17 +960,17 @@ class Store(private val ctx: Context) {
             check(profile == s["id"])
             val existsIds = s.rows("tasks").map { it.getString("id") }.toMutableSet()
             val existsUids =
-                s.rows("tasks").mapNotNull { it.optString("icsUid").takeIf(String::isNotEmpty) }.toMutableSet()
+                s.rows("tasks").mapNotNull { it.optNonNullString("icsUid").takeIf(String::isNotEmpty) }.toMutableSet()
             val projectsByName =
                 s.rows("projects")
-                    .filter { !it.optBoolean("deleted") && it.optString("parent").isEmpty() }
+                    .filter { !it.optBoolean("deleted") && it.optNonNullString("parent").isEmpty() }
                     .associate { it.getString("name").trim().lowercase() to it.getString("id") }
                     .toMutableMap()
             val inboxId =
-                s.optJSONObject("preferences")?.optString("inboxProject")?.takeIf { it.isNotEmpty() }
+                s.optJSONObject("preferences")?.optNonNullString("inboxProject")?.takeIf { it.isNotEmpty() }
                     ?: projectsByName["inbox"].orEmpty()
             val dateId =
-                s.optJSONObject("preferences")?.optString("dateProject")?.takeIf { it.isNotEmpty() }
+                s.optJSONObject("preferences")?.optNonNullString("dateProject")?.takeIf { it.isNotEmpty() }
                     ?: projectsByName["date"].orEmpty()
             val tasksArr = s.getJSONArray("tasks")
             val pendingArr = s.getJSONArray("pending")
@@ -931,7 +1033,7 @@ class Store(private val ctx: Context) {
                                         .put("name", rawName.take(200))
                                         .put("icon", "")
                                         .put("color", normalizeDavColor(list.color))
-                                        .put("sortOrder", String.format("n%06d", projectsArr.length()))
+                                        .put("sortOrder", String.format(java.util.Locale.ROOT, "n%06d", projectsArr.length()))
                                 projectsArr.put(proj)
                                 if (profile != "local") createArr.put(proj)
                                 pid
@@ -969,8 +1071,14 @@ class Store(private val ctx: Context) {
                     "parent",
                     "parentId",
                 )) item.remove(field)
-            val name = if (item.optString("day").isEmpty()) "inbox" else "date"
-            val project = s.rows("projects").first { it.optString("name") == name }.getString("id")
+            val name = if (item.optNonNullString("day").isEmpty()) "inbox" else "date"
+            val prefKey = if (name == "inbox") "inboxProject" else "dateProject"
+            val boundId = s.optJSONObject("preferences")?.optNonNullString(prefKey).orEmpty()
+            val project =
+                s.rows("projects").firstOrNull { boundId.isNotEmpty() && it.optString("id") == boundId }?.getString("id")
+                    ?: s.rows("projects").firstOrNull { it.optString("name") == name }?.getString("id")
+                    ?: s.rows("projects").firstOrNull { !it.optBoolean("deleted") }?.getString("id")
+                    ?: error("No target project")
             item.put("id", uuid()).put("done", false).put("deleted", false).put("project", project)
             s.getJSONArray("tasks").put(item)
             s.getJSONArray("pending").put(JSONObject().put("body", item).put("mutation", uuid()))
@@ -1153,15 +1261,41 @@ class Store(private val ctx: Context) {
             if (profile == "local") return@withLock original
             val host = original.getString("host")
             val token = original.getString("token")
-            original.rows("create").forEach { post(host, "projects", it, token) }
-            var bytes = 0
-            val commands =
-                original.rows("pending").take(100).takeWhile {
-                    bytes += it.toString().toByteArray().size
-                    bytes < 950000
+            val createQueue = original.rows("create")
+            val succeededCreates = mutableSetOf<String>()
+            val failedCreates = mutableSetOf<String>()
+            for (proj in createQueue) {
+                try {
+                    post(host, "projects", proj, token)
+                    succeededCreates.add(proj.optString("id"))
+                } catch (e: IllegalStateException) {
+                    val msg = e.message.orEmpty()
+                    if (msg.startsWith("HTTP 400") || msg.startsWith("HTTP 403") || msg.startsWith("HTTP 409")) {
+                        failedCreates.add(proj.optString("id"))
+                    } else throw e
                 }
-            val prepared = commands.map { prepare(original, it) }
+            }
+            var bytes = 0
+            val rawPending = original.rows("pending").take(100)
+            val commands = mutableListOf<JSONObject>()
+            for (it in rawPending) {
+                val sz = it.toString().toByteArray().size
+                if (commands.isNotEmpty() && bytes + sz >= 950000) break
+                bytes += sz
+                commands.add(it)
+            }
             val blocked = mutableSetOf<String>()
+            val prepared = mutableListOf<JSONObject>()
+            for (cmd in commands) {
+                try {
+                    prepared.add(prepare(original, cmd))
+                } catch (e: Exception) {
+                    val msg = e.message.orEmpty()
+                    if (e is java.io.FileNotFoundException || e is IllegalArgumentException || msg.startsWith("HTTP 400") || msg.startsWith("HTTP 403") || msg.startsWith("HTTP 413")) {
+                        blocked.add(cmd.getJSONObject("body").getString("id"))
+                    } else throw e
+                }
+            }
             fun send(changes: List<JSONObject>, delta: Boolean = false) =
                 post(
                     host,
@@ -1175,13 +1309,15 @@ class Store(private val ctx: Context) {
                 try {
                     send(prepared, true)
                 } catch (e: IllegalStateException) {
-                    if (e.message !in setOf("HTTP 400", "HTTP 403", "HTTP 409")) throw e
+                    val msg = e.message.orEmpty()
+                    if (!msg.startsWith("HTTP 400") && !msg.startsWith("HTTP 403") && !msg.startsWith("HTTP 409")) throw e
                     for ((id, group) in
                         prepared.groupBy { it.getJSONObject("body").getString("id") }) {
                         try {
                             send(group)
                         } catch (conflict: IllegalStateException) {
-                            if (conflict.message !in setOf("HTTP 400", "HTTP 403", "HTTP 409"))
+                            val cm = conflict.message.orEmpty()
+                            if (!cm.startsWith("HTTP 400") && !cm.startsWith("HTTP 403") && !cm.startsWith("HTTP 409"))
                                 throw conflict
                             blocked.add(id)
                         }
@@ -1195,11 +1331,11 @@ class Store(private val ctx: Context) {
                 val drafts =
                     s.rows("drafts") + s.rows("tasks").filter { it.getString("id") in blocked }
                 s.put("drafts", JSONArray(drafts))
-                val rest =
-                    s.rows("pending").drop(commands.size).filterNot {
-                        it.getJSONObject("body").getString("id") in blocked
-                    }
-                val local = s.rows("create").drop(original.rows("create").size)
+                val rest = s.rows("pending").drop(commands.size)
+                val local = s.rows("create").filterNot { it.optString("id") in succeededCreates || it.optString("id") in failedCreates }
+                val prevDefaultTime =
+                    s.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
+                        ?: "09:00"
                 val tasks = linkedMapOf<String, JSONObject>()
                 if (reply.optBoolean("delta")) {
                     s.rows("tasks").forEach { tasks[it.getString("id")] = it }
@@ -1233,10 +1369,17 @@ class Store(private val ctx: Context) {
                     .apply()
                 HinaWidgetProvider.refreshAll(ctx)
                 val defaultTime =
-                    s.optJSONObject("preferences")?.optString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
+                    s.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
                         ?: "09:00"
-                tasks.forEach { (id, t) ->
-                    if (previous[id]?.toString() != t.toString()) {
+                val finalTasks = s.rows("tasks").associateBy { it.getString("id") }
+                val work = WorkManager.getInstance(ctx)
+                (previous.keys - finalTasks.keys).forEach { removedId ->
+                    work.cancelUniqueWork(profile + removedId)
+                    work.cancelAllWorkByTag("rem|$profile|$removedId")
+                }
+                finalTasks.forEach { (id, t) ->
+                    val defChanged = prevDefaultTime != defaultTime && t.optNonNullString("time").isEmpty()
+                    if (defChanged || previous[id]?.toString() != t.toString()) {
                         schedule(ctx, profile, t, defaultTime)
                     }
                 }
@@ -1269,7 +1412,7 @@ class Store(private val ctx: Context) {
                             }
                             notify(
                                 ctx,
-                                it.getInt("id"),
+                                1_000_000 + (it.getInt("id") and 0x0fffffff),
                                 it.getString("actor") + " · " + action,
                                 task.optString("title"),
                                 task.optString("id"),
@@ -1355,7 +1498,7 @@ suspend fun rescheduleAll(ctx: Context) {
     val profile = s.optString("id")
     if (profile.isEmpty()) return
     val defaultTime =
-        s.optJSONObject("preferences")?.optString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
+        s.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
             ?: "09:00"
     s.rows("tasks").forEach { t -> schedule(ctx, profile, t, defaultTime) }
 }
@@ -1370,21 +1513,21 @@ fun schedule(ctx: Context, profile: String, task: JSONObject, defaultTime: Strin
     if (task.optBoolean("done") || task.optBoolean("deleted")) return
     val offsets = mutableListOf<Long>()
     val remArr = task.optJSONArray("reminders")
-    if (remArr != null && remArr.length() > 0) {
+    if (remArr != null) {
         for (i in 0 until remArr.length()) {
             val v = remArr.optLong(i, -1L)
             if (v in 0L..5256000L && v !in offsets) offsets.add(v)
         }
     } else {
-        task.optString("offset").toLongOrNull()?.takeIf { it in 0L..5256000L }?.let { offsets.add(it) }
+        task.optNonNullString("offset").toLongOrNull()?.takeIf { it in 0L..5256000L }?.let { offsets.add(it) }
     }
     if (offsets.isEmpty()) return
-    val time = task.optString("time").ifBlank { defaultTime.ifBlank { "09:00" } }
+    val time = task.optNonNullString("time").ifBlank { defaultTime.ifBlank { "09:00" } }
     val date =
-        runCatching { java.time.LocalDateTime.parse(task.optString("day") + "T" + time) }
+        runCatching { java.time.LocalDateTime.parse(task.optNonNullString("day") + "T" + time) }
             .getOrNull() ?: return
     val nowMs = System.currentTimeMillis()
-    val zoneRaw = task.optString("zone").trim()
+    val zoneRaw = task.optNonNullString("zone").trim()
     val zoneId =
         if (zoneRaw.isNotEmpty()) {
             runCatching { java.time.ZoneId.of(zoneRaw) }
@@ -1425,7 +1568,7 @@ class Reminder(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
                     ?.let {
                         notify(
                             applicationContext,
-                            it.getString("id").hashCode(),
+                            2_000_000 + (it.getString("id").hashCode() and 0x0fffffff),
                             "Hina",
                             it.getString("title"),
                             it.getString("id"),
