@@ -63,8 +63,18 @@ class ImportTest {
         assertEquals(2, p.tasks[1].recurrence!!.getJSONArray("monthlyWeekdays").length())
         assertEquals(5, p.tasks[2].recurrence!!.getJSONArray("byMonth").getInt(0))
 
-        val g1 = Triple("Work", "#112233", Triple(listOf(Candidate("p1", "Release", "") to null), 0, emptyList()))
-        val g2 = Triple("Home", "#445566", Triple(listOf(Candidate("c1", "Checklist", "", done = true) to "p1"), 0, emptyList()))
+        val g1 =
+            Triple(
+                "Work",
+                "#112233",
+                Triple(listOf<Pair<Candidate, String?>>(Candidate("p1", "Release", "") to null), 0, emptyList<String>()),
+            )
+        val g2 =
+            Triple(
+                "Home",
+                "#445566",
+                Triple(listOf<Pair<Candidate, String?>>(Candidate("c1", "Checklist", "", done = true) to "p1"), 0, emptyList<String>()),
+            )
         val merged = resolveSubtasksAcrossLists(listOf(g1, g2))
         assertEquals(1, merged.lists.size)
         assertEquals("Work", merged.lists[0].name)
