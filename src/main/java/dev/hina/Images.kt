@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -13,8 +14,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import java.io.*
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
@@ -70,6 +73,7 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
     var message by remember { mutableStateOf("") }
     var link by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var fullViewUploadId by remember { mutableStateOf<String?>(null) }
     val directory = File(ctx.filesDir, "pictures")
     fun import(read: () -> ByteArray) {
         if (busy) return
@@ -186,14 +190,22 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                                                                 .toString(),
                                                         )
                                                         .readBytes()
-                                                !local && p.has("uploadId") ->
-                                                    store.picture(
-                                                        profile,
-                                                        "images/" +
-                                                            java.util.UUID.fromString(
+                                                !local && p.has("uploadId") -> {
+                                                    val uid =
+                                                        java.util.UUID.fromString(
                                                                 p.getString("uploadId")
-                                                            ),
-                                                    )
+                                                            )
+                                                            .toString()
+                                                    runCatching {
+                                                            store.picture(
+                                                                profile,
+                                                                "images/$uid?thumb=1",
+                                                            )
+                                                        }
+                                                        .getOrElse {
+                                                            store.picture(profile, "images/$uid")
+                                                        }
+                                                }
                                                 else -> return@runCatching null
                                             }
                                         val opts =
@@ -212,13 +224,80 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                                     .getOrNull()
                             }
                     }
-                image?.let { Image(it.asImageBitmap(), null, Modifier.size(138.dp)) }
-                    ?: Text(p.optString("url", "…"), maxLines = 3)
+                val remoteId =
+                    if (!local && p.has("uploadId")) {
+                        runCatching {
+                                java.util.UUID.fromString(p.getString("uploadId")).toString()
+                            }
+                            .getOrNull()
+                    } else null
+                image?.let {
+                    Image(
+                        it.asImageBitmap(),
+                        null,
+                        Modifier.size(138.dp).let { m ->
+                            if (remoteId != null) m.clickable { fullViewUploadId = remoteId }
+                            else m
+                        },
+                    )
+                } ?: Text(p.optString("url", "…"), maxLines = 3)
                 TextButton(
                     { change(JSONArray(list.filterIndexed { j, _ -> i != j })) },
                     enabled = !busy,
                 ) {
                     Text(text("Remove|Убрать"))
+                }
+            }
+        }
+    }
+    val previewId = fullViewUploadId
+    if (previewId != null) {
+        val fullBitmap by
+            produceState<Bitmap?>(null, previewId) {
+                value =
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                                val bytes = store.picture(profile, "images/$previewId")
+                                val opts =
+                                    BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                require(opts.outWidth.toLong() * opts.outHeight in 1..64000000L)
+                                opts.inJustDecodeBounds = false
+                                opts.inSampleSize =
+                                    maxOf(1, opts.outWidth / 1600, opts.outHeight / 1600)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                            }
+                            .getOrNull()
+                    }
+            }
+        Dialog(onDismissRequest = { fullViewUploadId = null }) {
+            Surface(shape = MaterialTheme.shapes.medium) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val bmp = fullBitmap
+                    if (bmp != null) {
+                        Image(
+                            bmp.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp),
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height(180.dp),
+                            contentAlignment = androidx.compose.ui.Alignment.Center,
+                        ) { CircularProgressIndicator() }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = { fullViewUploadId = null }) {
+                            Text(text("Close|Закрыть"))
+                        }
+                    }
                 }
             }
         }

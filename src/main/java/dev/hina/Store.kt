@@ -323,6 +323,24 @@ class Store(private val ctx: Context) {
             apiCall(s.getString("host"), "DELETE", "sessions/$family", null, s.getString("token"))
         }
 
+    suspend fun fetchInfo(): JSONObject =
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") == "local") return@withLock JSONObject()
+            apiCall(s.getString("host"), "GET", "info", null, s.getString("token"))
+        }
+
+    suspend fun regenerateRecoveryCodes(code: String): JSONObject =
+        network.withLock {
+            val s = authorized()
+            post(
+                s.getString("host"),
+                "account/recovery-codes",
+                JSONObject().put("code", code.trim()),
+                s.getString("token"),
+            )
+        }
+
     suspend fun listGrants(): JSONObject =
         network.withLock {
             val s = authorized()
@@ -336,6 +354,7 @@ class Store(private val ctx: Context) {
         allProjects: Boolean = true,
         projectIds: List<String> = emptyList(),
         permissions: List<String> = emptyList(),
+        expiresInDays: Int = 90,
     ): JSONObject =
         network.withLock {
             val s = authorized()
@@ -353,8 +372,19 @@ class Store(private val ctx: Context) {
                 payload.put("write", true)
             }
             if (neverExpires) payload.put("neverExpires", true)
-            else payload.put("expiresInDays", 90)
+            else payload.put("expiresInDays", expiresInDays.coerceIn(1, 365))
             post(s.getString("host"), "grants", payload, s.getString("token"))
+        }
+
+    suspend fun revokeAllGrants() =
+        network.withLock {
+            val s = authorized()
+            post(
+                s.getString("host"),
+                "grants",
+                JSONObject().put("revoke", true),
+                s.getString("token"),
+            )
         }
 
     suspend fun revokeGrant(id: String) =
@@ -440,6 +470,36 @@ class Store(private val ctx: Context) {
             val liveProjs = cur.rows("projects").filterNot { it.optBoolean("deleted") }
             cur.put("tasks", JSONArray(liveTasks))
             cur.put("projects", JSONArray(liveProjs))
+            save(cur.getString("id"), cur)
+            HinaWidgetProvider.refreshAll(ctx)
+            cur
+        }
+    }
+
+    suspend fun purgeTrashItem(taskId: String): JSONObject {
+        network.withLock {
+            val s = authorized()
+            if (s.getString("id") != "local") {
+                apiCall(s.getString("host"), "DELETE", "trash/$taskId", null, s.getString("token"))
+            }
+        }
+        return serial.withLock {
+            val cur = current()
+            val rows = cur.rows("tasks")
+            val toDrop = mutableSetOf(taskId)
+            val queue = ArrayDeque<String>()
+            queue.add(taskId)
+            while (queue.isNotEmpty()) {
+                val pid = queue.removeFirst()
+                rows.forEach { t ->
+                    val tid = t.optString("id")
+                    if (tid.isNotEmpty() && t.optString("parent") == pid && toDrop.add(tid)) {
+                        queue.add(tid)
+                    }
+                }
+            }
+            val liveTasks = rows.filterNot { it.optString("id") in toDrop }
+            cur.put("tasks", JSONArray(liveTasks))
             save(cur.getString("id"), cur)
             HinaWidgetProvider.refreshAll(ctx)
             cur
@@ -988,16 +1048,20 @@ class Store(private val ctx: Context) {
         return out
     }
 
-    suspend fun share(profile: String, id: String, user: String) =
+    suspend fun share(
+        profile: String,
+        id: String,
+        user: String,
+        color: String = "",
+        remove: Boolean = false,
+    ) =
         network.withLock {
             val s = authorized()
             check(s["id"] == profile)
-            post(
-                s.getString("host"),
-                "projects",
-                JSONObject().put("project", id).put("share", user),
-                s.getString("token"),
-            )
+            val body = JSONObject().put("project", id).put("share", user)
+            if (remove) body.put("remove", true)
+            else if (color.isNotBlank()) body.put("color", color)
+            post(s.getString("host"), "projects", body, s.getString("token"))
         }
 
     suspend fun awaitUpdate(): Boolean {
