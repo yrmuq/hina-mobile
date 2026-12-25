@@ -475,10 +475,25 @@ private fun entryCandidates(base: URI): List<URI> {
     return out.values.toList()
 }
 
+internal sealed class DavProgress {
+    data class Connecting(val endpoint: String) : DavProgress()
+    object FindingHome : DavProgress()
+    object ListingCollections : DavProgress()
+    data class FetchingList(val index: Int, val total: Int, val name: String) : DavProgress()
+    data class ParsingList(val index: Int, val total: Int, val name: String) : DavProgress()
+    data class LinkingSubtasks(val totalLists: Int) : DavProgress()
+}
+
 private fun fallbackListName(href: String): String =
     href.trimEnd('/').substringAfterLast('/').replace("%20", " ").trim().ifEmpty { "Imported" }
 
-fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Preview {
+internal fun fetchCalDavPreview(
+    rawUrl: String,
+    username: String,
+    password: String,
+    isCancelled: () -> Boolean = { false },
+    onProgress: (DavProgress) -> Unit = {},
+): Preview {
     val base = validateDavUrl(rawUrl)
     val user = username.trim()
     if (user.isEmpty() || password.isEmpty()) {
@@ -511,6 +526,8 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
     var sawAuthErr = false
 
     for (cand in entryCandidates(base)) {
+        if (isCancelled()) throw java.util.concurrent.CancellationException("cancelled")
+        onProgress(DavProgress.Connecting(cand.rawPath.orEmpty().ifEmpty { "/" }))
         val resp = runCatching { davRequest("PROPFIND", cand, auth, "0", discoverXml) }.getOrNull() ?: continue
         val (st, xml, finalUrl) = resp
         if (st == 401 || st == 403) {
@@ -528,6 +545,8 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
         parseFirstHref(xml, "current-user-principal")?.let { p ->
             val purl = runCatching { finalUrl.resolve(p) }.getOrNull()
             if (purl != null && sameOrigin(base, purl)) {
+                if (isCancelled()) throw java.util.concurrent.CancellationException("cancelled")
+                onProgress(DavProgress.FindingHome)
                 val r2 = runCatching { davRequest("PROPFIND", purl, auth, "0", discoverXml) }.getOrNull()
                 if (r2 != null) {
                     if (r2.first == 401 || r2.first == 403) sawAuthErr = true
@@ -543,6 +562,8 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
             }
         }
         if (homeUrl != null) break
+        if (isCancelled()) throw java.util.concurrent.CancellationException("cancelled")
+        onProgress(DavProgress.ListingCollections)
         val r3 = runCatching { davRequest("PROPFIND", finalUrl, auth, "1", listXml) }.getOrNull()
         if (r3 != null && r3.first in 200..299 && runCatching { rejectUnsafeXml(r3.second) }.isSuccess) {
             val cols = parseDavCollections(r3.second)
@@ -557,6 +578,8 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
     }
 
     if (homeUrl != null) {
+        if (isCancelled()) throw java.util.concurrent.CancellationException("cancelled")
+        onProgress(DavProgress.ListingCollections)
         val (st, xml, hurl) = davRequest("PROPFIND", homeUrl!!, auth, "1", listXml)
         if (st == 401 || st == 403) throw IllegalStateException("HINA-MOB08 Invalid username or password")
         if (st !in 200..299) throw IllegalStateException("HINA-MOB08 Failed listing task collections (HTTP $st)")
@@ -575,7 +598,12 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
         mutableListOf<Triple<String, String, Triple<List<Pair<Candidate, String?>>, Int, List<String>>>>()
     val warnings = mutableListOf<String>()
 
-    for ((colUrl, col) in deduped) {
+    val totalLists = deduped.size
+    for ((idx, pair) in deduped.withIndex()) {
+        if (isCancelled()) throw java.util.concurrent.CancellationException("cancelled")
+        val (colUrl, col) = pair
+        val listName = col.name.ifBlank { fallbackListName(col.href) }.take(200)
+        onProgress(DavProgress.FetchingList(idx + 1, totalLists, listName))
         val combined = StringBuilder()
         var fetched = false
         val rep = runCatching { davRequest("REPORT", colUrl, auth, "1", reportXml) }.getOrNull()
@@ -593,8 +621,8 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
                 fetched = true
             }
         }
-        val listName = col.name.ifBlank { fallbackListName(col.href) }.take(200)
         if (!fetched) {
+            if (isCancelled()) throw java.util.concurrent.CancellationException("cancelled")
             val exportUri = URI(colUrl.toString().substringBefore('?') + "?export")
             val (st, ical, _) = davRequest("GET", exportUri, auth)
             if (st in 200..299 && "BEGIN:VCALENDAR" in ical) {
@@ -606,9 +634,11 @@ fun fetchCalDavPreview(rawUrl: String, username: String, password: String): Prev
         }
         val text = combined.toString()
         if ("BEGIN:VTODO" !in text) continue
+        onProgress(DavProgress.ParsingList(idx + 1, totalLists, listName))
         rawGroups.add(Triple(listName, col.color, parseCalendarRaw(text)))
     }
 
+    onProgress(DavProgress.LinkingSubtasks(rawGroups.size))
     val merged = resolveSubtasksAcrossLists(rawGroups)
     return merged.copy(warnings = warnings + merged.warnings)
 }

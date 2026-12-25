@@ -336,12 +336,14 @@ private fun Field(
     value: String,
     secret: Boolean = false,
     lines: Int = 1,
+    enabled: Boolean = true,
     change: (String) -> Unit,
 ) {
     OutlinedTextField(
         value,
         change,
         Modifier.fillMaxWidth(),
+        enabled = enabled,
         label = { Text(text(name)) },
         singleLine = lines == 1,
         minLines = lines,
@@ -461,8 +463,26 @@ private fun Planner(
     LaunchedEffect(screenProtected) { onScreenPrivacyChange(screenProtected) }
     val profile = state.optString("id")
     val online = profile.isNotEmpty() && profile != "local"
-    val projects = state.rows("projects")
-    val tasks = state.rows("tasks")
+    val projects = remember(state) { state.rows("projects") }
+    val tasks = remember(state) { state.rows("tasks") }
+    val projectById = remember(projects) { projects.associateBy { it.optString("id") } }
+    val taskById = remember(tasks) { tasks.associateBy { it.optString("id") } }
+    val deletedAnc = remember(tasks) { deletedAncestorIds(tasks) }
+    val childCounts =
+        remember(tasks) {
+            val m = HashMap<String, IntArray>()
+            tasks.forEach { t ->
+                if (!t.optBoolean("deleted")) {
+                    val par = t.optNonNullString("parent")
+                    if (par.isNotEmpty()) {
+                        val arr = m.getOrPut(par) { IntArray(2) }
+                        arr[1]++
+                        if (t.optBoolean("done")) arr[0]++
+                    }
+                }
+            }
+            m
+        }
 
     fun bound(name: String): String {
         val prefKey = if (name == "inbox") "inboxProject" else "dateProject"
@@ -540,7 +560,12 @@ private fun Planner(
     }
 
     LaunchedEffect(Unit) {
-        state = withContext(Dispatchers.IO) { store.load() }
+        try {
+            state = withContext(Dispatchers.IO) { store.load() }
+        } catch (e: Exception) {
+            status = e.message?.takeIf { it.startsWith("HINA-") } ?: "HINA-MOB01 " + text("Failed to load profile|Не удалось загрузить профиль")
+            return@LaunchedEffect
+        }
         while (true) {
             today = LocalDate.now()
             if (state.optString("id") != "local" && screen == "list") refresh()
@@ -612,10 +637,33 @@ private fun Planner(
         var davUser by remember { mutableStateOf("") }
         var davPass by remember { mutableStateOf("") }
         var davErr by remember { mutableStateOf("") }
+        var davStage by remember { mutableStateOf("") }
+        var davProgress by remember { mutableStateOf<Float?>(null) }
+        var davElapsedSec by remember { mutableStateOf(0) }
+        var davJob by remember { mutableStateOf<Job?>(null) }
+        var davCancel by remember { mutableStateOf<java.util.concurrent.atomic.AtomicBoolean?>(null) }
+        LaunchedEffect(caldavBusy) {
+            if (caldavBusy) {
+                davElapsedSec = 0
+                while (caldavBusy) {
+                    delay(1000)
+                    davElapsedSec++
+                }
+            }
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                davCancel?.set(true)
+                davJob?.cancel()
+            }
+        }
         AlertDialog(
             onDismissRequest = {
                 if (!caldavBusy) {
                     davPass = ""
+                    davErr = ""
+                    davStage = ""
+                    davProgress = null
                     caldavOpen = false
                 }
             },
@@ -627,16 +675,63 @@ private fun Planner(
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Field("CalDAV server URL (e.g. Baikal)|Адрес сервера CalDAV (напр. Baikal)", davUrl) { davUrl = it }
-                    Field("Username|Имя пользователя", davUser) { davUser = it }
+                    Field(
+                        "CalDAV server URL (e.g. Baikal)|Адрес сервера CalDAV (напр. Baikal)",
+                        davUrl,
+                        enabled = !caldavBusy,
+                    ) { davUrl = it }
+                    Field("Username|Имя пользователя", davUser, enabled = !caldavBusy) { davUser = it }
                     OutlinedTextField(
                         value = davPass,
                         onValueChange = { davPass = it },
+                        enabled = !caldavBusy,
                         label = { Text(text("Password|Пароль")) },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (caldavBusy) {
+                        Surface(
+                            tonalElevation = 1.dp,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Text(
+                                        davStage.ifBlank { text("Connecting to server|Подключаюсь к серверу") },
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text("${davElapsedSec}s|${davElapsedSec} с"),
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.outline,
+                                    )
+                                }
+                                val prog = davProgress
+                                if (prog != null) {
+                                    LinearProgressIndicator(
+                                        progress = { prog.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                    }
                     if (davErr.isNotEmpty()) {
                         Text(davErr, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                     }
@@ -651,28 +746,96 @@ private fun Planner(
                         val pwd = davPass
                         davPass = ""
                         davErr = ""
+                        davStage = text("Connecting to server|Подключаюсь к серверу")
+                        davProgress = null
+                        davElapsedSec = 0
+                        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+                        davCancel = cancelFlag
                         caldavBusy = true
-                        scope.launch {
-                            try {
-                                val res = withContext(Dispatchers.IO) { fetchCalDavPreview(u, usr, pwd) }
-                                caldavBusy = false
-                                caldavOpen = false
-                                preview = res
-                            } catch (e: Exception) {
-                                caldavBusy = false
-                                davErr =
-                                    e.message?.takeIf { it.startsWith("HINA-") }
-                                        ?: text("HINA-MOB08 CalDAV import failed|HINA-MOB08 Не удалось загрузить из CalDAV")
+                        davJob =
+                            scope.launch {
+                                try {
+                                    val res =
+                                        withContext(Dispatchers.IO) {
+                                            fetchCalDavPreview(
+                                                u,
+                                                usr,
+                                                pwd,
+                                                isCancelled = { cancelFlag.get() },
+                                                onProgress = { p ->
+                                                    val (msg, frac) =
+                                                        when (p) {
+                                                            is DavProgress.Connecting ->
+                                                                text("Connecting to server|Подключаюсь к серверу") + " (${p.endpoint})" to null
+                                                            DavProgress.FindingHome ->
+                                                                text("Finding task home|Ищу раздел с задачами") to null
+                                                            DavProgress.ListingCollections ->
+                                                                text("Listing task collections|Получаю список календарей") to null
+                                                            is DavProgress.FetchingList ->
+                                                                text("Loading list|Загружаю список") +
+                                                                    " ${p.index}/${p.total}: ${p.name}" to
+                                                                    ((p.index.toFloat() - 0.5f) / p.total.coerceAtLeast(1))
+                                                            is DavProgress.ParsingList ->
+                                                                text("Parsing list|Разбираю задачи") +
+                                                                    " ${p.index}/${p.total}: ${p.name}" to
+                                                                    (p.index.toFloat() / p.total.coerceAtLeast(1))
+                                                            is DavProgress.LinkingSubtasks ->
+                                                                text("Linking subtasks|Связываю подзадачи") + " (${p.totalLists})" to 1f
+                                                        }
+                                                    scope.launch(Dispatchers.Main) {
+                                                        if (!cancelFlag.get()) {
+                                                            davStage = msg
+                                                            davProgress = frac
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    if (!cancelFlag.get()) {
+                                        caldavBusy = false
+                                        davCancel = null
+                                        davJob = null
+                                        davStage = ""
+                                        davProgress = null
+                                        caldavOpen = false
+                                        preview = res
+                                    }
+                                } catch (_: java.util.concurrent.CancellationException) {
+                                    if (davCancel === cancelFlag) {
+                                        caldavBusy = false
+                                        davCancel = null
+                                        davJob = null
+                                        davStage = ""
+                                        davProgress = null
+                                    }
+                                } catch (e: Exception) {
+                                    if (!cancelFlag.get()) {
+                                        caldavBusy = false
+                                        davCancel = null
+                                        davJob = null
+                                        davStage = ""
+                                        davProgress = null
+                                        davErr =
+                                            e.message?.takeIf { it.startsWith("HINA-") }
+                                                ?: text("HINA-MOB08 CalDAV import failed|HINA-MOB08 Не удалось загрузить из CalDAV")
+                                    }
+                                }
                             }
-                        }
                     },
-                ) { Text(if (caldavBusy) "..." else text("Load preview|Загрузить предпросмотр")) }
+                ) { Text(if (caldavBusy) text("Loading…|Загрузка…") else text("Load preview|Загрузить предпросмотр")) }
             },
             dismissButton = {
                 TextButton(
-                    enabled = !caldavBusy,
                     onClick = {
+                        davCancel?.set(true)
+                        davJob?.cancel()
+                        davCancel = null
+                        davJob = null
+                        caldavBusy = false
+                        davStage = ""
+                        davProgress = null
                         davPass = ""
+                        davErr = ""
                         caldavOpen = false
                     },
                 ) { Text(text("Cancel|Отмена")) }
@@ -741,9 +904,9 @@ private fun Planner(
     }
 
     fun matchesView(t: JSONObject, target: String): Boolean {
-        val day = t.optString("day")
+        val day = t.optNonNullString("day")
         val done = t.optBoolean("done")
-        if (t.optBoolean("deleted") || hasDeletedAncestor(state, t)) return target == "trash"
+        if (t.optBoolean("deleted") || t.optString("id") in deletedAnc) return target == "trash"
         if (target.startsWith("tag:")) {
             if (done) return false
             val want = target.removePrefix("tag:")
@@ -752,7 +915,7 @@ private fun Planner(
         if (done) {
             if (target == "completed") return true
             if (t.optBoolean("daily")) return false
-            val proj = projects.find { it.optString("id") == target }
+            val proj = projectById[target]
             return proj != null &&
                 t.optString("project") == target &&
                 (proj.optBoolean("shared") || proj.optBoolean("showCompleted"))
@@ -770,73 +933,107 @@ private fun Planner(
 
     val sortMode = state.optJSONObject("preferences")?.optString("sortMode", "manual") ?: "manual"
     val selected =
-        tasks
-            .filter { t ->
-                if (query.isNotBlank()) {
-                    !t.optBoolean("deleted") &&
-                        !hasDeletedAncestor(state, t) &&
-                        listOf("title", "description", "tags").any {
-                            t.optString(it).contains(query, true)
+        remember(tasks, projects, deletedAnc, view, query, sortMode, today) {
+            tasks
+                .filter { t ->
+                    if (query.isNotBlank()) {
+                        !t.optBoolean("deleted") &&
+                            t.optString("id") !in deletedAnc &&
+                            listOf("title", "description", "tags").any {
+                                t.optString(it).contains(query, true)
+                            }
+                    } else matchesView(t, view)
+                }
+                .let { list ->
+                    val sorted =
+                        when (sortMode) {
+                            "priority" -> list.sortedWith(compareBy({ it.optInt("priority", 4) }, { it.optNonNullString("day") }))
+                            "title" -> list.sortedBy { it.optString("title").lowercase() }
+                            "date" -> list.sortedWith(compareBy({ it.optNonNullString("day") }, { it.optInt("priority", 4) }))
+                            else -> list.sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optNonNullString("day") }))
                         }
-                } else matchesView(t, view)
-            }
-            .let { list ->
-                val sorted =
-                    when (sortMode) {
-                        "priority" -> list.sortedWith(compareBy({ it.optInt("priority", 4) }, { it.optNonNullString("day") }))
-                        "title" -> list.sortedBy { it.optString("title").lowercase() }
-                        "date" -> list.sortedWith(compareBy({ it.optNonNullString("day") }, { it.optInt("priority", 4) }))
-                        else -> list.sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optNonNullString("day") }))
-                    }
-                if (view == "today" && query.isEmpty()) {
-                    val todayStr = today.toString()
-                    sorted.sortedByDescending {
-                        val d = it.optNonNullString("day")
-                        d.isNotEmpty() && d < todayStr && !it.optBoolean("done")
-                    }
-                } else sorted
-            }
+                    if (view == "today" && query.isEmpty()) {
+                        val todayStr = today.toString()
+                        sorted.sortedByDescending {
+                            val d = it.optNonNullString("day")
+                            d.isNotEmpty() && d < todayStr && !it.optBoolean("done")
+                        }
+                    } else sorted
+                }
+        }
 
     val isFlatView =
         query.isNotBlank() ||
             view in setOf("today", "tomorrow", "next", "recurring", "completed", "trash") ||
             view.startsWith("tag:")
+    val collapsedSnapshot = collapsedTasks.toMap()
     val orderedSelected: List<Pair<JSONObject, Int>> =
-        if (isFlatView) {
-            selected.map { it to 0 }
-        } else {
-            val visIds = selected.map { it.optString("id") }.toSet()
-            val byParent = mutableMapOf<String, MutableList<JSONObject>>()
-            val roots = mutableListOf<JSONObject>()
-            selected.forEach { t ->
-                val par = t.optNonNullString("parent")
-                if (par.isNotEmpty() && par in visIds) {
-                    byParent.getOrPut(par) { mutableListOf() }.add(t)
-                } else roots.add(t)
-            }
-            val out = mutableListOf<Pair<JSONObject, Int>>()
-            val stack = ArrayDeque<Pair<JSONObject, Int>>()
-            val seen = mutableSetOf<String>()
-            roots.asReversed().forEach { stack.addLast(it to 0) }
-            while (stack.isNotEmpty()) {
-                val (cur, depth) = stack.removeLast()
-                val cid = cur.optString("id")
-                if (!seen.add(cid)) continue
-                out.add(cur to depth.coerceAtMost(5))
-                if (collapsedTasks[cid] != true) {
-                    byParent[cid]?.asReversed()?.forEach { stack.addLast(it to (depth + 1)) }
+        remember(selected, isFlatView, collapsedSnapshot) {
+            if (isFlatView) {
+                selected.map { it to 0 }
+            } else {
+                val visIds = selected.map { it.optString("id") }.toSet()
+                val byParent = mutableMapOf<String, MutableList<JSONObject>>()
+                val roots = mutableListOf<JSONObject>()
+                selected.forEach { t ->
+                    val par = t.optNonNullString("parent")
+                    if (par.isNotEmpty() && par in visIds) {
+                        byParent.getOrPut(par) { mutableListOf() }.add(t)
+                    } else roots.add(t)
                 }
+                val out = mutableListOf<Pair<JSONObject, Int>>()
+                val stack = ArrayDeque<Pair<JSONObject, Int>>()
+                val seen = mutableSetOf<String>()
+                roots.asReversed().forEach { stack.addLast(it to 0) }
+                while (stack.isNotEmpty()) {
+                    val (cur, depth) = stack.removeLast()
+                    val cid = cur.optString("id")
+                    if (!seen.add(cid)) continue
+                    out.add(cur to depth.coerceAtMost(5))
+                    if (collapsedSnapshot[cid] != true) {
+                        byParent[cid]?.asReversed()?.forEach { stack.addLast(it to (depth + 1)) }
+                    }
+                }
+                out
             }
-            out
         }
 
     val tagCounts =
-        remember(tasks) {
+        remember(tasks, deletedAnc) {
             val m = sortedMapOf<String, Int>()
             tasks.forEach { t ->
-                if (!t.optBoolean("deleted") && !t.optBoolean("done")) {
+                if (!t.optBoolean("deleted") && t.optString("id") !in deletedAnc && !t.optBoolean("done")) {
                     taskTags(t).forEach { tg -> m[tg] = (m[tg] ?: 0) + 1 }
                 }
+            }
+            m
+        }
+    val viewCounts =
+        remember(tasks, projects, deletedAnc, today) {
+            val inboxId = bound("inbox")
+            val todayStr = today.toString()
+            val tomorrowStr = today.plusDays(1).toString()
+            val visDone = projects.filter { it.optBoolean("shared") || it.optBoolean("showCompleted") }.map { it.optString("id") }.toSet()
+            val m = HashMap<String, Int>()
+            tasks.forEach { t ->
+                if (t.optBoolean("deleted") || t.optString("id") in deletedAnc) {
+                    m["trash"] = (m["trash"] ?: 0) + 1
+                    return@forEach
+                }
+                val pid = t.optString("project")
+                if (t.optBoolean("done")) {
+                    if (!t.optBoolean("daily") && pid in visDone) {
+                        m[pid] = (m[pid] ?: 0) + 1
+                    }
+                    return@forEach
+                }
+                if (pid == inboxId) m["inbox"] = (m["inbox"] ?: 0) + 1
+                val d = t.optNonNullString("day")
+                if (d.isNotEmpty() && d <= todayStr) m["today"] = (m["today"] ?: 0) + 1
+                if (d == tomorrowStr) m["tomorrow"] = (m["tomorrow"] ?: 0) + 1
+                if (d.isNotEmpty() && d > todayStr) m["next"] = (m["next"] ?: 0) + 1
+                if (t.optBoolean("daily")) m["recurring"] = (m["recurring"] ?: 0) + 1
+                if (pid.isNotEmpty()) m[pid] = (m[pid] ?: 0) + 1
             }
             m
         }
@@ -869,7 +1066,7 @@ private fun Planner(
                                 else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
                         )
                     }
-                    val pendingCount = state.rows("pending").size
+                    val pendingCount = state.optJSONArray("pending")?.length() ?: 0
                     if (online && pendingCount > 0) {
                         Text(
                             pendingCount.toString(),
@@ -899,7 +1096,7 @@ private fun Planner(
                     }
                 }
                 tabs.forEach { item ->
-                    val cnt = tasks.count { matchesView(it, item) }
+                    val cnt = viewCounts[item] ?: 0
                     val isSel = screen == "list" && view == item
                     DrawerRow(
                         selected = isSel,
@@ -942,7 +1139,7 @@ private fun Planner(
                             .filter { it.optNonNullString("parent") == pid }
                             .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("name") }))
                     val isCollapsed = collapsed[pid] == true
-                    val cnt = tasks.count { matchesView(it, pid) }
+                    val cnt = viewCounts[pid] ?: 0
                     val isSel = screen == "list" && view == pid
                     DrawerRow(
                         selected = isSel,
@@ -1036,7 +1233,7 @@ private fun Planner(
                     if (!isCollapsed) {
                         children.forEachIndexed { cIdx, ch ->
                             val cid = ch.getString("id")
-                            val ccnt = tasks.count { matchesView(it, cid) }
+                            val ccnt = viewCounts[cid] ?: 0
                             val chSel = screen == "list" && view == cid
                             DrawerRow(
                                 selected = chSel,
@@ -1148,7 +1345,7 @@ private fun Planner(
                     if (archivedOpen) {
                         archivedProjects.forEach { ap ->
                             val aid = ap.getString("id")
-                            val acnt = tasks.count { matchesView(it, aid) }
+                            val acnt = viewCounts[aid] ?: 0
                             val aSel = screen == "list" && view == aid
                             DrawerRow(
                                 selected = aSel,
@@ -1996,8 +2193,7 @@ private fun Planner(
                                                 }
                                             }
                                             val projName =
-                                                projects
-                                                    .find { it["id"] == t["project"] }
+                                                projectById[t.optString("project")]
                                                     ?.let {
                                                         if (isHidden(it)) "" else "${it.optString("icon")} ${it.optString("name")}"
                                                     }
@@ -2007,13 +2203,13 @@ private fun Planner(
                                                     " ×" + missedCount(t, today)
                                                 else ""
                                             val tagsStr = taskTags(t).joinToString(" ") { "#$it" }
-                                            val kids = childTasks(state, t.optString("id"))
+                                            val kidsArr = childCounts[t.optString("id")]
                                             val kidsBadge =
-                                                if (kids.isNotEmpty()) "${kids.count { it.optBoolean("done") }}/${kids.size}"
+                                                if (kidsArr != null && kidsArr[1] > 0) "${kidsArr[0]}/${kidsArr[1]}"
                                                 else null
                                             val parentLabel =
                                                 if (isFlatView && t.optNonNullString("parent").isNotEmpty())
-                                                    tasks.find { it.optString("id") == t.optNonNullString("parent") }
+                                                    taskById[t.optNonNullString("parent")]
                                                         ?.optString("title")
                                                         ?.let { "↳ $it" }
                                                 else null

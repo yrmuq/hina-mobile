@@ -24,12 +24,13 @@ class HinaWidgetProvider : AppWidgetProvider() {
             try {
                 val state = Store(context.applicationContext).load()
                 val today = LocalDate.now().toString()
+                val allTasks = state.rows("tasks")
+                val delAnc = deletedAncestorIds(allTasks)
                 val due =
-                    state
-                        .rows("tasks")
+                    allTasks
                         .filter { t ->
                             !t.optBoolean("deleted") &&
-                                !hasDeletedAncestor(state, t) &&
+                                t.optString("id") !in delAnc &&
                                 !t.optBoolean("done") &&
                                 t.optNonNullString("day").let { it.isNotEmpty() && it <= today }
                         }
