@@ -35,4 +35,51 @@ class DataTest {
         assertEquals(setOf("a", "b"), trashBranch(rows, "a"))
         assertThrows(IllegalArgumentException::class.java) { trashBranch(rows, "c") }
     }
+
+    @Test
+    fun encryptedJournalReplayPreservesBaseQueueAndTaskOrder() {
+        val base =
+            JSONObject(
+                """{"id":"u","tasks":[{"id":"a"},{"id":"b"}],"pending":[{"mutation":"one"}],"preferences":{"sortMode":"manual"}}"""
+            )
+        val log =
+            JSONObject(
+                """{"profile":"u","entries":[
+            {"promote":true,"tasks":[{"id":"c"}],"pending":[{"mutation":"two"}]},
+            {"promote":true,"tasks":[{"id":"b","title":"draft"}],"pending":[{"mutation":"three"}]},
+            {"promote":false,"tasks":[{"id":"a","sortOrder":"1"}],"pending":[]}
+        ]}"""
+            )
+        val result = replayEdits(base, log)
+        assertEquals(listOf("b", "c", "a"), result.rows("tasks").map { it.getString("id") })
+        assertEquals("manual", result.getJSONObject("preferences").getString("sortMode"))
+        assertEquals(
+            listOf("one", "two", "three"),
+            result.rows("pending").map { it.getString("mutation") },
+        )
+        assertEquals(
+            result.toString(),
+            replayEdits(JSONObject(base.toString()), JSONObject(log.toString())).toString(),
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            replayEdits(base, log.copyJson().put("profile", "other"))
+        }
+        assertThrows(org.json.JSONException::class.java) {
+            replayEdits(base, JSONObject("""{"profile":"u","entries":[{}]}"""))
+        }
+        assertEquals(2, base.rows("tasks").size)
+        assertEquals(1, base.rows("pending").size)
+    }
+
+    @Test
+    fun expiryAndPrivateCopies() {
+        assertTrue(isExpiredSession("HTTP 401 · expired"))
+        assertTrue(isExpiredSession("HTTP 401"))
+        assertFalse(isExpiredSession("HTTP 403 · denied"))
+        val state =
+            JSONObject(
+                """{"id":"host|u","projects":[{"name":"inbox","shared":true,"id":"team","owner":"u"},{"name":"inbox","owner":"u","id":"mine"}]}"""
+            )
+        assertEquals("mine", privateProject(state, "inbox"))
+    }
 }

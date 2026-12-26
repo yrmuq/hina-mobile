@@ -484,6 +484,7 @@ private fun Planner(
     val screenProtected = secureEverywhere || screen == "settings" || (infoBanner.isNotEmpty() && infoBannerSensitive)
     LaunchedEffect(screenProtected) { onScreenPrivacyChange(screenProtected) }
     val profile = state.optString("id")
+    val linkedDrafts=remember(profile){mutableMapOf<String,LinkedDraft>()}
     var editingExisting by remember(profile) { mutableStateOf(false) }
     var staged by remember(profile,draft) { mutableStateOf(emptyList<JSONObject>()) }
     var refreshAgain by remember(profile) { mutableStateOf(false) }
@@ -555,7 +556,7 @@ private fun Planner(
                     refreshAgain=false
                     val snapshot=state
                     val synced=withContext(Dispatchers.IO) {store.sync()}
-                    if(state === snapshot && synced.optString("id")==profile) state=synced
+                    if(state === snapshot && synced.optString("id")==profile && synced.optLong("_revision")!=snapshot.optLong("_revision",-1)) state=synced
                 } while(refreshAgain && profile==state.optString("id"))
                 status = ""
             } catch (e: Exception) {
@@ -588,7 +589,7 @@ private fun Planner(
     }
 
     fun save(b: JSONObject, closeScreen: Boolean = true, original:JSONObject?=null, children:List<JSONObject> = emptyList()) {
-        val item = b.copyJson()
+        val item = b.shallowCopy()
         val p = item.optString("project")
         val dated = item.optNonNullString("day").isNotBlank()
         if (item.optNonNullString("parent").isEmpty()) {
@@ -953,7 +954,8 @@ private fun Planner(
     fun matchesView(t: JSONObject, target: String): Boolean {
         val day = t.optNonNullString("day")
         val done = t.optBoolean("done")
-        if (t.optBoolean("deleted") || t.optString("id") in deletedAnc) return target == "trash"
+        if (t.optBoolean("deleted")) return target=="trash"
+        if(t.optString("id") in deletedAnc) return false
         if (target.startsWith("tag:")) {
             if (done) return false
             val want = target.removePrefix("tag:")
@@ -1089,7 +1091,7 @@ private fun Planner(
             val m = HashMap<String, Int>()
             tasks.forEach { t ->
                 if (t.optBoolean("deleted") || t.optString("id") in deletedAnc) {
-                    m["trash"] = (m["trash"] ?: 0) + 1
+                    if(t.optBoolean("deleted")) m["trash"] = (m["trash"] ?: 0) + 1
                     return@forEach
                 }
                 val pid = t.optString("project")
@@ -1793,6 +1795,11 @@ private fun Planner(
                         }
                     }
                 }
+                state.rows("projectDrafts").firstOrNull()?.let {project->
+                    TextButton(onClick={runEdit(false){store.retryProject(profile,project.getString("id"))}}) {
+                        Text(text("Retry creating project|Повторить создание проекта")+" · "+project.optString("name"))
+                    }
+                }
                 state.rows("drafts").firstOrNull()?.let { task ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -2147,6 +2154,7 @@ private fun Planner(
                             taskById = taskById,
                             childrenByParent = liveChildrenByParent,
                             staged = staged,
+                            linkedDrafts=linkedDrafts,
                             removeStaged = { staged=staged-it },
                             shareWarning = shareTargetWarning,
                             onOpenUri = { uri ->
@@ -2160,7 +2168,7 @@ private fun Planner(
                             onOpenTask = { target ->
                                 shareTargetWarning = false
                                 editingExisting=true
-                                draft = target
+                                draft = linkedDrafts[target.optString("id")]?.base ?: target
                                 screen = "edit"
                             },
                             onToggleChild = { child, done ->
@@ -2381,7 +2389,7 @@ private fun Planner(
                                             .padding(start = (depth * 20).dp)
                                             .clickable {
                                                 editingExisting=true
-                                                draft = t
+                                                draft = linkedDrafts[t.optString("id")]?.base ?: t
                                                 screen = "edit"
                                             },
                                 ) {
@@ -2513,7 +2521,7 @@ private fun Planner(
                                                 ) { Text("↓", fontSize = 12.sp) }
                                             }
                                         }
-                                        if (view == "trash") {
+                                        if (view == "trash" && t.optBoolean("deleted")) {
                                             TextButton(
                                                 onClick = { runEdit(false) { store.purgeTrashItem(tidStr) } },
                                             ) { Text("×", color = MaterialTheme.colorScheme.error) }
@@ -3344,9 +3352,18 @@ private fun SettingsScreen(
     }
 }
 
+private data class LinkedDraft(
+    val base: JSONObject,
+    val body: JSONObject,
+    val comment: String,
+    val rule: List<String>,
+    val child: String,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EditTask(
+    linkedDrafts: MutableMap<String, LinkedDraft>,
     state: JSONObject,
     t: JSONObject,
     projects: List<JSONObject>,
@@ -3358,42 +3375,66 @@ private fun EditTask(
     onOpenTask: (JSONObject) -> Unit,
     onToggleChild: (JSONObject, Boolean) -> Unit,
     onDeleteChild: (JSONObject) -> Unit,
-    staged:List<JSONObject>,
-    removeStaged:(JSONObject)->Unit,
+    staged: List<JSONObject>,
+    removeStaged: (JSONObject) -> Unit,
     onCreateChild: (JSONObject, String) -> Unit,
     save: (JSONObject) -> Unit,
 ) {
-    val taskKey = t.optString("id")
-    var b by remember(taskKey) { mutableStateOf(t.copyJson()) }
+    val taskKey = state.optString("id") + "|" + t.optString("id")
+    val cached = remember(taskKey) { linkedDrafts.remove(t.getString("id")) }
+    var b by remember(taskKey) { mutableStateOf(cached?.body ?: t.shallowCopy()) }
     var mdPreview by remember(taskKey) { mutableStateOf(false) }
-    var newComment by remember(taskKey) { mutableStateOf("") }
+    var newComment by remember(taskKey) { mutableStateOf(cached?.comment.orEmpty()) }
+    var child by remember(taskKey) { mutableStateOf(cached?.child.orEmpty()) }
     fun set(k: String, v: Any) {
         b = b.shallowCopy().put(k, v)
     }
 
     val rec = b.optJSONObject("recurrence")
-    var recInterval by remember(taskKey) { mutableStateOf((rec?.optInt("interval", 1) ?: 1).toString()) }
-    var recEnd by remember(taskKey) { mutableStateOf(rec?.optNonNullString("endDate").orEmpty()) }
-    var recMax by remember(taskKey) {
-        mutableStateOf(if (rec != null && rec.has("maxCount") && !rec.isNull("maxCount")) rec.optInt("maxCount").toString() else "")
-    }
-    var recMonthlyDays by remember(taskKey) {
-        mutableStateOf(
-            rec?.optJSONArray("monthlyDays")?.let { arr ->
-                (0 until arr.length()).joinToString(",") { arr.getInt(it).toString() }
-            }.orEmpty()
-        )
-    }
-    var recMonthlyWds by remember(taskKey) {
-        mutableStateOf(
-            rec?.optJSONArray("monthlyWeekdays")?.let { arr ->
-                (0 until arr.length()).mapNotNull { i ->
-                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                    "${o.optInt("nth")}${o.optString("weekday")}"
-                }.joinToString(",")
-            }.orEmpty()
-        )
-    }
+    var recInterval by
+        remember(taskKey) {
+            mutableStateOf(cached?.rule?.get(0) ?: (rec?.optInt("interval", 1) ?: 1).toString())
+        }
+    var recEnd by
+        remember(taskKey) {
+            mutableStateOf(cached?.rule?.get(1) ?: rec?.optNonNullString("endDate").orEmpty())
+        }
+    var recMax by
+        remember(taskKey) {
+            mutableStateOf(
+                cached?.rule?.get(2)
+                    ?: if (rec != null && rec.has("maxCount") && !rec.isNull("maxCount"))
+                        rec.optInt("maxCount").toString()
+                    else ""
+            )
+        }
+    var recMonthlyDays by
+        remember(taskKey) {
+            mutableStateOf(
+                cached?.rule?.get(3)
+                    ?: rec?.optJSONArray("monthlyDays")
+                        ?.let { arr ->
+                            (0 until arr.length()).joinToString(",") { arr.getInt(it).toString() }
+                        }
+                        .orEmpty()
+            )
+        }
+    var recMonthlyWds by
+        remember(taskKey) {
+            mutableStateOf(
+                cached?.rule?.get(4)
+                    ?: rec?.optJSONArray("monthlyWeekdays")
+                        ?.let { arr ->
+                            (0 until arr.length())
+                                .mapNotNull { i ->
+                                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                                    "${o.optInt("nth")}${o.optString("weekday")}"
+                                }
+                                .joinToString(",")
+                        }
+                        .orEmpty()
+            )
+        }
 
     Column(
         Modifier.verticalScroll(rememberScrollState()),
@@ -3406,15 +3447,25 @@ private fun EditTask(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text("Target project is shared with other members|Целевой проект общий для нескольких участников"),
+                    text(
+                        "Target project is shared with other members|Целевой проект общий для нескольких участников"
+                    ),
                     Modifier.padding(10.dp),
                     fontSize = 12.sp,
                 )
             }
         }
         Field("Title|Задача", b.optString("title")) { set("title", it) }
-        LazyRow(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-            items(projects) { p ->
+        var projectQuery by remember(taskKey) { mutableStateOf("") }
+        if (projects.size > 12)
+            Field("Find project|Найти проект", projectQuery) { projectQuery = it }
+        val matching =
+            remember(projects, projectQuery) {
+                if (projectQuery.isBlank()) projects
+                else projects.filter { it.optString("name").contains(projectQuery, true) }
+            }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(matching) { p ->
                 FilterChip(
                     b["project"] == p["id"],
                     { set("project", p["id"]) },
@@ -3427,90 +3478,127 @@ private fun EditTask(
             listOf("inbox", "today", "tomorrow").forEachIndexed { i, d ->
                 TextButton(
                     onClick = {
-                        set("day", if (i == 0) "" else LocalDate.now().plusDays((i - 1).toLong()).toString())
+                        set(
+                            "day",
+                            if (i == 0) ""
+                            else LocalDate.now().plusDays((i - 1).toLong()).toString(),
+                        )
                     }
-                ) { Text(if (i == 0) text("No date|Без даты") else label(d)) }
+                ) {
+                    Text(if (i == 0) text("No date|Без даты") else label(d))
+                }
             }
         }
         Field("Time HH:mm|Время ЧЧ:ММ", b.optNonNullString("time")) { set("time", it) }
-        Field("Timezone (optional)|Часовой пояс (опционально)", b.optNonNullString("zone")) { set("zone", it) }
+        Field("Timezone (optional)|Часовой пояс (опционально)", b.optNonNullString("zone")) {
+            set("zone", it)
+        }
 
-        val activeFreq = if (b.optBoolean("daily")) b.optJSONObject("recurrence")?.optNonNullString("freq")?.ifBlank { null } ?: b.optNonNullString("repeat").ifBlank { "daily" } else ""
-        var remindersOpen by remember(taskKey) {mutableStateOf(false)}
-        TextButton(onClick={remindersOpen=!remindersOpen}) {
-            Text(text("Reminders|Напоминания")+" · "+(b.optJSONArray("reminders")?.length() ?: if(b.optNonNullString("offset").isEmpty()) 0 else 1))
+        val activeFreq =
+            if (b.optBoolean("daily"))
+                b.optJSONObject("recurrence")?.optNonNullString("freq")?.ifBlank { null }
+                    ?: b.optNonNullString("repeat").ifBlank { "daily" }
+            else ""
+        var remindersOpen by remember(taskKey) { mutableStateOf(false) }
+        TextButton(onClick = { remindersOpen = !remindersOpen }) {
+            Text(
+                text("Reminders|Напоминания") +
+                    " · " +
+                    (b.optJSONArray("reminders")?.length()
+                        ?: if (b.optNonNullString("offset").isEmpty()) 0 else 1)
+            )
         }
-        if(remindersOpen) {
-        val existingRems: List<Int> =
-            b.optJSONArray("reminders")?.let { arr ->
-                (0 until arr.length()).map { arr.optInt(it) }.filter { it in 0..5_256_000 }
-            } ?: listOfNotNull(b.optNonNullString("offset").toIntOrNull()?.takeIf { it in 0..5_256_000 })
-        var days by remember(taskKey) { mutableStateOf("") }
-        var hrs by remember(taskKey) { mutableStateOf("") }
-        var mins by remember(taskKey) { mutableStateOf("") }
-        Text(text("Remind me before|Напомнить за"))
-        if (existingRems.isNotEmpty()) {
-            Strip {
-                existingRems.forEach { m ->
-                    InputChip(
-                        selected = true,
-                        onClick = {
-                            val nextList = existingRems.filterNot { it == m }
-                            val copy = b.copyJson()
-                            if (nextList.isEmpty()) {
-                                copy.remove("reminders")
-                                copy.put("offset", "")
-                            } else {
-                                copy.put("reminders", JSONArray(nextList))
-                                copy.put("offset", nextList.first().toString())
-                            }
-                            b = copy
-                        },
-                        label = { Text("${formatReminderMins(m)} ×") },
-                    )
+        if (remindersOpen) {
+            val existingRems: List<Int> =
+                b.optJSONArray("reminders")?.let { arr ->
+                    (0 until arr.length()).map { arr.optInt(it) }.filter { it in 0..5_256_000 }
                 }
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) {
-                Field("Days|Дни", days) { if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..3649) days = it }
-            }
-            Box(Modifier.weight(1f)) {
-                Field("Hours|Часы", hrs) { if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..23) hrs = it }
-            }
-            Box(Modifier.weight(1f)) {
-                Field("Min|Мин", mins) { if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..59) mins = it }
-            }
-            TextButton(
-                onClick = {
-                    val v = (days.toIntOrNull() ?: 0) * 1440 + (hrs.toIntOrNull() ?: 0) * 60 + (mins.toIntOrNull() ?: 0)
-                    if (v in 0..5_256_000 && existingRems.size < 20 && v !in existingRems) {
-                        val nextList = (existingRems + v).sorted()
-                        b = b.copyJson().put("reminders", JSONArray(nextList)).put("offset", nextList.first().toString())
-                        days = ""
-                        hrs = ""
-                        mins = ""
+                    ?: listOfNotNull(
+                        b.optNonNullString("offset").toIntOrNull()?.takeIf { it in 0..5_256_000 }
+                    )
+            var days by remember(taskKey) { mutableStateOf("") }
+            var hrs by remember(taskKey) { mutableStateOf("") }
+            var mins by remember(taskKey) { mutableStateOf("") }
+            Text(text("Remind me before|Напомнить за"))
+            if (existingRems.isNotEmpty()) {
+                Strip {
+                    existingRems.forEach { m ->
+                        InputChip(
+                            selected = true,
+                            onClick = {
+                                val nextList = existingRems.filterNot { it == m }
+                                val copy = b.copyJson()
+                                if (nextList.isEmpty()) {
+                                    copy.remove("reminders")
+                                    copy.put("offset", "")
+                                } else {
+                                    copy.put("reminders", JSONArray(nextList))
+                                    copy.put("offset", nextList.first().toString())
+                                }
+                                b = copy
+                            },
+                            label = { Text("${formatReminderMins(m)} ×") },
+                        )
                     }
                 }
-            ) { Text("+") }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1f)) {
+                    Field("Days|Дни", days) {
+                        if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..3649) days = it
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    Field("Hours|Часы", hrs) {
+                        if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..23) hrs = it
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    Field("Min|Мин", mins) {
+                        if (it.isEmpty() || (it.toIntOrNull() ?: -1) in 0..59) mins = it
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        val v =
+                            (days.toIntOrNull() ?: 0) * 1440 +
+                                (hrs.toIntOrNull() ?: 0) * 60 +
+                                (mins.toIntOrNull() ?: 0)
+                        if (v in 0..5_256_000 && existingRems.size < 20 && v !in existingRems) {
+                            val nextList = (existingRems + v).sorted()
+                            b =
+                                b.copyJson()
+                                    .put("reminders", JSONArray(nextList))
+                                    .put("offset", nextList.first().toString())
+                            days = ""
+                            hrs = ""
+                            mins = ""
+                        }
+                    }
+                ) {
+                    Text("+")
+                }
+            }
         }
-
         // Priority & Color swatches
-        }
         Strip {
             (1..4).forEach { i ->
                 FilterChip(b.optInt("priority", 4) == i, { set("priority", i) }, { Text("P$i") })
             }
         }
-        Strip {
-            colorSwatches.forEach { hex ->
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(colorSwatches.toList()) { hex ->
                 val c = parseColorHex(hex) ?: MaterialTheme.colorScheme.surfaceVariant
                 Box(
                     Modifier.size(26.dp)
                         .background(c, CircleShape)
                         .border(
                             if (b.optString("color") == hex) 3.dp else 1.dp,
-                            if (b.optString("color") == hex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                            if (b.optString("color") == hex) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline,
                             CircleShape,
                         )
                         .clickable { set("color", hex) }
@@ -3519,161 +3607,306 @@ private fun EditTask(
         }
 
         // Full Recurrence
-        var repeatOpen by remember(taskKey) {mutableStateOf(false)}
-        TextButton(onClick={repeatOpen=!repeatOpen}) { Text(text("Repeat|Повтор")+" "+activeFreq) }
-        if(repeatOpen) {
-        Strip {
-            listOf("" to "Once|Один раз", "daily" to "Daily|Ежедневно", "weekly" to "Weekly|Еженедельно", "monthly" to "Monthly|Ежемесячно", "yearly" to "Yearly|Ежегодно").forEach { (period, caption) ->
-                FilterChip(
-                    activeFreq == period,
-                    {
-                        val next = b.copyJson().put("repeat", period).put("daily", period != "")
-                        if (period == "") {
-                            next.remove("recurrence")
-                            recInterval = "1"
-                            recEnd = ""
-                            recMax = ""
-                            recMonthlyDays = ""
-                            recMonthlyWds = ""
-                        } else {
-                            val r = next.optJSONObject("recurrence")?.copyJson() ?: JSONObject().put("mode", "scheduled").put("interval", 1)
-                            r.put("freq", period)
-                            if (period == "daily") {
-                                r.remove("byWeekday"); r.remove("monthlyMode"); r.remove("nth"); r.remove("weekday")
-                                r.remove("monthlyDays"); r.remove("monthlyWeekdays"); r.remove("byMonth")
-                                recMonthlyDays = ""; recMonthlyWds = ""
-                            } else if (period == "weekly") {
-                                r.remove("monthlyMode"); r.remove("nth"); r.remove("weekday")
-                                r.remove("monthlyDays"); r.remove("monthlyWeekdays"); r.remove("byMonth")
-                                recMonthlyDays = ""; recMonthlyWds = ""
-                            } else if (period == "monthly") {
-                                r.remove("byWeekday"); r.remove("byMonth")
-                            } else if (period == "yearly") {
-                                r.remove("byWeekday"); r.remove("monthlyMode"); r.remove("nth"); r.remove("weekday")
-                            }
-                            next.put("recurrence", r)
-                        }
-                        b = next
-                    },
-                    { Text(text(caption)) },
-                )
-            }
+        var repeatOpen by remember(taskKey) { mutableStateOf(false) }
+        TextButton(onClick = { repeatOpen = !repeatOpen }) {
+            Text(text("Repeat|Повтор") + " " + activeFreq)
         }
-        if (activeFreq.isNotEmpty()) {
-            val curRec = b.optJSONObject("recurrence") ?: JSONObject().put("mode", "scheduled").put("freq", activeFreq).put("interval", 1)
-            val mode = curRec.optString("mode", "scheduled")
+        if (repeatOpen) {
             Strip {
-                FilterChip(mode == "scheduled", { set("recurrence", curRec.copyJson().put("mode", "scheduled")) }, { Text(text("Scheduled|По расписанию")) })
-                FilterChip(mode == "after_completion", { set("recurrence", curRec.copyJson().put("mode", "after_completion")) }, { Text(text("After completion|После выполнения")) })
-            }
-            if (activeFreq == "weekly") {
-                val chosen = (0 until (curRec.optJSONArray("byWeekday")?.length() ?: 0)).map { curRec.getJSONArray("byWeekday").getString(it) }.toSet()
-                Strip {
-                    weekdays.forEach { wd ->
+                listOf(
+                        "" to "Once|Один раз",
+                        "daily" to "Daily|Ежедневно",
+                        "weekly" to "Weekly|Еженедельно",
+                        "monthly" to "Monthly|Ежемесячно",
+                        "yearly" to "Yearly|Ежегодно",
+                    )
+                    .forEach { (period, caption) ->
                         FilterChip(
-                            wd in chosen,
+                            activeFreq == period,
                             {
-                                val nextSet = if (wd in chosen) chosen - wd else chosen + wd
-                                set("recurrence", curRec.copyJson().put("byWeekday", JSONArray(nextSet.toList())))
+                                val next =
+                                    b.copyJson().put("repeat", period).put("daily", period != "")
+                                if (period == "") {
+                                    next.remove("recurrence")
+                                    recInterval = "1"
+                                    recEnd = ""
+                                    recMax = ""
+                                    recMonthlyDays = ""
+                                    recMonthlyWds = ""
+                                } else {
+                                    val r =
+                                        next.optJSONObject("recurrence")?.copyJson()
+                                            ?: JSONObject()
+                                                .put("mode", "scheduled")
+                                                .put("interval", 1)
+                                    r.put("freq", period)
+                                    if (period == "daily") {
+                                        r.remove("byWeekday")
+                                        r.remove("monthlyMode")
+                                        r.remove("nth")
+                                        r.remove("weekday")
+                                        r.remove("monthlyDays")
+                                        r.remove("monthlyWeekdays")
+                                        r.remove("byMonth")
+                                        recMonthlyDays = ""
+                                        recMonthlyWds = ""
+                                    } else if (period == "weekly") {
+                                        r.remove("monthlyMode")
+                                        r.remove("nth")
+                                        r.remove("weekday")
+                                        r.remove("monthlyDays")
+                                        r.remove("monthlyWeekdays")
+                                        r.remove("byMonth")
+                                        recMonthlyDays = ""
+                                        recMonthlyWds = ""
+                                    } else if (period == "monthly") {
+                                        r.remove("byWeekday")
+                                        r.remove("byMonth")
+                                    } else if (period == "yearly") {
+                                        r.remove("byWeekday")
+                                        r.remove("monthlyMode")
+                                        r.remove("nth")
+                                        r.remove("weekday")
+                                    }
+                                    next.put("recurrence", r)
+                                }
+                                b = next
                             },
-                            { Text(wd) },
+                            { Text(text(caption)) },
                         )
                     }
-                }
             }
-            if (activeFreq == "monthly") {
-                val mm = curRec.optString("monthlyMode", "day_of_month")
+            if (activeFreq.isNotEmpty()) {
+                val curRec =
+                    b.optJSONObject("recurrence")
+                        ?: JSONObject()
+                            .put("mode", "scheduled")
+                            .put("freq", activeFreq)
+                            .put("interval", 1)
+                val mode = curRec.optString("mode", "scheduled")
                 Strip {
                     FilterChip(
-                        mm == "day_of_month",
-                        {
-                            val nr = curRec.copyJson().put("monthlyMode", "day_of_month")
-                            nr.remove("nth"); nr.remove("weekday")
-                            set("recurrence", nr)
-                        },
-                        { Text(text("Day of month|Число месяца")) },
+                        mode == "scheduled",
+                        { set("recurrence", curRec.copyJson().put("mode", "scheduled")) },
+                        { Text(text("Scheduled|По расписанию")) },
                     )
                     FilterChip(
-                        mm == "last_day",
-                        {
-                            val nr = curRec.copyJson().put("monthlyMode", "last_day")
-                            nr.remove("nth"); nr.remove("weekday")
-                            set("recurrence", nr)
-                        },
-                        { Text(text("Last day|Последний день")) },
+                        mode == "after_completion",
+                        { set("recurrence", curRec.copyJson().put("mode", "after_completion")) },
+                        { Text(text("After completion|После выполнения")) },
                     )
-                    FilterChip(mm == "nth_weekday", { set("recurrence", curRec.copyJson().put("monthlyMode", "nth_weekday").put("nth", curRec.optInt("nth", 1)).put("weekday", curRec.optString("weekday", "MO").ifBlank { "MO" })) }, { Text(text("Nth weekday|День недели по счёту")) })
                 }
-                if (mm == "nth_weekday") {
-                    val curNth = curRec.optInt("nth", 1)
-                    val curWd = curRec.optString("weekday", "MO")
-                    Strip {
-                        listOf(1 to "1", 2 to "2", 3 to "3", 4 to "4", -1 to text("Last|Посл.")).forEach { (n, lbl) ->
-                            FilterChip(curNth == n, { set("recurrence", curRec.copyJson().put("nth", n)) }, { Text(lbl) })
-                        }
-                    }
+                if (activeFreq == "weekly") {
+                    val chosen =
+                        (0 until (curRec.optJSONArray("byWeekday")?.length() ?: 0))
+                            .map { curRec.getJSONArray("byWeekday").getString(it) }
+                            .toSet()
                     Strip {
                         weekdays.forEach { wd ->
-                            FilterChip(curWd == wd, { set("recurrence", curRec.copyJson().put("weekday", wd)) }, { Text(wd) })
+                            FilterChip(
+                                wd in chosen,
+                                {
+                                    val nextSet = if (wd in chosen) chosen - wd else chosen + wd
+                                    set(
+                                        "recurrence",
+                                        curRec
+                                            .copyJson()
+                                            .put("byWeekday", JSONArray(nextSet.toList())),
+                                    )
+                                },
+                                { Text(wd) },
+                            )
                         }
                     }
                 }
-            }
-            if (activeFreq == "yearly") {
-                val selMonths = (0 until (curRec.optJSONArray("byMonth")?.length() ?: 0)).map { curRec.getJSONArray("byMonth").getInt(it) }.toSet()
-                val mLabels = if (UiLang.pref == "ru" || (UiLang.pref == "auto" && Locale.getDefault().language == "ru")) monthShortRu else monthShortEn
-                Strip {
-                    mLabels.forEachIndexed { idx, lbl ->
-                        val mNum = idx + 1
+                if (activeFreq == "monthly") {
+                    val mm = curRec.optString("monthlyMode", "day_of_month")
+                    Strip {
                         FilterChip(
-                            mNum in selMonths,
+                            mm == "day_of_month",
                             {
-                                val next = (if (mNum in selMonths) selMonths - mNum else selMonths + mNum).sorted()
-                                val nr = curRec.copyJson()
-                                if (next.isEmpty()) nr.remove("byMonth") else nr.put("byMonth", JSONArray(next))
+                                val nr = curRec.copyJson().put("monthlyMode", "day_of_month")
+                                nr.remove("nth")
+                                nr.remove("weekday")
                                 set("recurrence", nr)
                             },
-                            { Text(lbl) },
+                            { Text(text("Day of month|Число месяца")) },
+                        )
+                        FilterChip(
+                            mm == "last_day",
+                            {
+                                val nr = curRec.copyJson().put("monthlyMode", "last_day")
+                                nr.remove("nth")
+                                nr.remove("weekday")
+                                set("recurrence", nr)
+                            },
+                            { Text(text("Last day|Последний день")) },
+                        )
+                        FilterChip(
+                            mm == "nth_weekday",
+                            {
+                                set(
+                                    "recurrence",
+                                    curRec
+                                        .copyJson()
+                                        .put("monthlyMode", "nth_weekday")
+                                        .put("nth", curRec.optInt("nth", 1))
+                                        .put(
+                                            "weekday",
+                                            curRec.optString("weekday", "MO").ifBlank { "MO" },
+                                        ),
+                                )
+                            },
+                            { Text(text("Nth weekday|День недели по счёту")) },
                         )
                     }
+                    if (mm == "nth_weekday") {
+                        val curNth = curRec.optInt("nth", 1)
+                        val curWd = curRec.optString("weekday", "MO")
+                        Strip {
+                            listOf(1 to "1", 2 to "2", 3 to "3", 4 to "4", -1 to text("Last|Посл."))
+                                .forEach { (n, lbl) ->
+                                    FilterChip(
+                                        curNth == n,
+                                        { set("recurrence", curRec.copyJson().put("nth", n)) },
+                                        { Text(lbl) },
+                                    )
+                                }
+                        }
+                        Strip {
+                            weekdays.forEach { wd ->
+                                FilterChip(
+                                    curWd == wd,
+                                    { set("recurrence", curRec.copyJson().put("weekday", wd)) },
+                                    { Text(wd) },
+                                )
+                            }
+                        }
+                    }
                 }
-            }
-            if (activeFreq == "monthly" || activeFreq == "yearly") {
+                if (activeFreq == "yearly") {
+                    val selMonths =
+                        (0 until (curRec.optJSONArray("byMonth")?.length() ?: 0))
+                            .map { curRec.getJSONArray("byMonth").getInt(it) }
+                            .toSet()
+                    val mLabels =
+                        if (
+                            UiLang.pref == "ru" ||
+                                (UiLang.pref == "auto" && Locale.getDefault().language == "ru")
+                        )
+                            monthShortRu
+                        else monthShortEn
+                    Strip {
+                        mLabels.forEachIndexed { idx, lbl ->
+                            val mNum = idx + 1
+                            FilterChip(
+                                mNum in selMonths,
+                                {
+                                    val next =
+                                        (if (mNum in selMonths) selMonths - mNum
+                                            else selMonths + mNum)
+                                            .sorted()
+                                    val nr = curRec.copyJson()
+                                    if (next.isEmpty()) nr.remove("byMonth")
+                                    else nr.put("byMonth", JSONArray(next))
+                                    set("recurrence", nr)
+                                },
+                                { Text(lbl) },
+                            )
+                        }
+                    }
+                }
+                if (activeFreq == "monthly" || activeFreq == "yearly") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(Modifier.weight(1f)) {
+                            Field("Days (1,15,-1)|Числа (1,15,-1)", recMonthlyDays) {
+                                recMonthlyDays = it
+                            }
+                        }
+                        Box(Modifier.weight(1f)) {
+                            Field("Wds (1FR,3FR)|Дни (1FR,3FR)", recMonthlyWds) {
+                                recMonthlyWds = it
+                            }
+                        }
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(Modifier.weight(1f)) { Field("Days (1,15,-1)|Числа (1,15,-1)", recMonthlyDays) { recMonthlyDays = it } }
-                    Box(Modifier.weight(1f)) { Field("Wds (1FR,3FR)|Дни (1FR,3FR)", recMonthlyWds) { recMonthlyWds = it } }
+                    Box(Modifier.weight(1f)) {
+                        Field("Every N|Каждые N", recInterval) { recInterval = it }
+                    }
+                    Box(Modifier.weight(1f)) {
+                        Field("End YYYY-MM-DD|До даты", recEnd) { recEnd = it }
+                    }
+                    Box(Modifier.weight(1f)) { Field("Max|Макс", recMax) { recMax = it } }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(Modifier.weight(1f)) { Field("Every N|Каждые N", recInterval) { recInterval = it } }
-                Box(Modifier.weight(1f)) { Field("End YYYY-MM-DD|До даты", recEnd) { recEnd = it } }
-                Box(Modifier.weight(1f)) { Field("Max|Макс", recMax) { recMax = it } }
-            }
         }
-
-        }
-        var navigate by remember(taskKey) {mutableStateOf<JSONObject?>(null)}
-        val initialRule=remember(taskKey){listOf(recInterval,recEnd,recMax,recMonthlyDays,recMonthlyWds)}
-        fun follow(target:JSONObject) {
-            if(b.toString()!=t.toString() || newComment.isNotBlank() || staged.isNotEmpty() ||
-                initialRule!=listOf(recInterval,recEnd,recMax,recMonthlyDays,recMonthlyWds)) navigate=target
+        var navigate by remember(taskKey) { mutableStateOf<JSONObject?>(null) }
+        val initialRule =
+            remember(taskKey) { listOf(recInterval, recEnd, recMax, recMonthlyDays, recMonthlyWds) }
+        fun follow(target: JSONObject) {
+            if (
+                cached != null ||
+                    child.isNotBlank() ||
+                    b.toString() != t.toString() ||
+                    newComment.isNotBlank() ||
+                    staged.isNotEmpty() ||
+                    initialRule !=
+                        listOf(recInterval, recEnd, recMax, recMonthlyDays, recMonthlyWds)
+            )
+                navigate = target
             else onOpenTask(target)
         }
-        navigate?.let {target ->
-            AlertDialog(onDismissRequest={navigate=null},
-                title={Text(text("Discard unsaved changes?|Отменить несохранённые изменения?"))},
-                confirmButton={TextButton(onClick={navigate=null;onOpenTask(target)}) {Text(text("Discard and open|Отменить и открыть"))}},
-                dismissButton={TextButton(onClick={navigate=null}){Text(text("Keep editing|Продолжить правку"))}})
+        navigate?.let { target ->
+            AlertDialog(
+                onDismissRequest = { navigate = null },
+                title = {
+                    Text(
+                        text(
+                            "Keep this draft while opening another task?|Оставить черновик и перейти к другой задаче?"
+                        )
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = staged.isEmpty() && t.getString("id") in taskById,
+                        onClick = {
+                            linkedDrafts[t.getString("id")] =
+                                LinkedDraft(
+                                    t,
+                                    b,
+                                    newComment,
+                                    listOf(
+                                        recInterval,
+                                        recEnd,
+                                        recMax,
+                                        recMonthlyDays,
+                                        recMonthlyWds,
+                                    ),
+                                    child,
+                                )
+                            navigate = null
+                            onOpenTask(target)
+                        },
+                    ) {
+                        Text(text("Keep and open|Оставить и открыть"))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { navigate = null }) {
+                        Text(text("Keep editing|Продолжить правку"))
+                    }
+                },
+            )
         }
-        // Parent link / lazy searchable reparent selector (O(1) lookup, candidates built only when opened)
+        // Parent link / lazy searchable reparent selector (O(1) lookup, candidates built only when
+        // opened)
         val parentTaskId = b.optNonNullString("parent")
         var parentPickerOpen by remember(taskKey) { mutableStateOf(false) }
         var reparentQuery by remember(taskKey) { mutableStateOf("") }
         if (parentTaskId.isNotEmpty()) {
             taskById[parentTaskId]?.let { par ->
-                TextButton(onClick = { follow(par) }) {
-                    Text("← ${par.optString("title")}")
-                }
+                TextButton(onClick = { follow(par) }) { Text("← ${par.optString("title")}") }
             }
         }
         val showParentPicker = parentPickerOpen || reparentQuery.isNotBlank()
@@ -3701,7 +3934,10 @@ private fun EditTask(
                     }
                     out
                 }
-            val projNameMap = remember(projects) { projects.associate { it.optString("id") to it.optString("name") } }
+            val projNameMap =
+                remember(projects) {
+                    projects.associate { it.optString("id") to it.optString("name") }
+                }
             val reparentCandidates =
                 remember(allTasks, myId, myDescs, reparentQuery) {
                     allTasks
@@ -3710,7 +3946,9 @@ private fun EditTask(
                             !it.optBoolean("deleted") &&
                                 cid != myId &&
                                 cid !in myDescs &&
-                                (reparentQuery.isBlank() || it.optString("title").contains(reparentQuery, ignoreCase = true))
+                                (reparentQuery.isBlank() ||
+                                    it.optString("title")
+                                        .contains(reparentQuery, ignoreCase = true))
                         }
                         .take(30)
                 }
@@ -3740,9 +3978,11 @@ private fun EditTask(
 
         // All subtasks shown on demand regardless of date or recurrence
         var subtasksOpen by remember(taskKey) { mutableStateOf(false) }
-        var child by remember(taskKey) { mutableStateOf("") }
+
         staged.forEach { pending ->
-            TextButton(onClick={ removeStaged(pending) }) { Text("× "+pending.optString("title")) }
+            TextButton(onClick = { removeStaged(pending) }) {
+                Text("× " + pending.optString("title"))
+            }
         }
         val children = childrenByParent[b.optString("id")].orEmpty()
         OutlinedButton(onClick = { subtasksOpen = !subtasksOpen }) {
@@ -3762,7 +4002,8 @@ private fun EditTask(
                     Text(
                         buildString {
                             append(item.optString("title"))
-                            if (item.optNonNullString("day").isNotEmpty()) append(" · ${item.optNonNullString("day")}")
+                            if (item.optNonNullString("day").isNotEmpty())
+                                append(" · ${item.optNonNullString("day")}")
                         },
                         Modifier.weight(1f).clickable { follow(item) },
                     )
@@ -3770,32 +4011,58 @@ private fun EditTask(
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { Field("Subtask|Подзадача", child) { child = it.take(2000) } }
+                Box(Modifier.weight(1f)) {
+                    Field("Subtask|Подзадача", child) { child = it.take(2000) }
+                }
                 TextButton(
                     {
                         onCreateChild(b, child.trim())
                         child = ""
                     },
                     enabled = child.isNotBlank() && b.optString("id").isNotEmpty(),
-                ) { Text("+") }
+                ) {
+                    Text("+")
+                }
             }
         }
 
         // Markdown Description with Preview toggle
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(text("Description (Markdown)|Описание (Markdown)"), Modifier.weight(1f), fontWeight = FontWeight.Medium)
+            Text(
+                text("Description (Markdown)|Описание (Markdown)"),
+                Modifier.weight(1f),
+                fontWeight = FontWeight.Medium,
+            )
             TextButton(onClick = { mdPreview = !mdPreview }) {
                 Text(if (mdPreview) text("Edit|Редактировать") else text("Preview|Просмотр"))
             }
         }
         if (mdPreview) {
-            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     b.optString("description").lines().forEach { line ->
                         when {
-                            line.startsWith("# ") -> Text(line.removePrefix("# "), fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                            line.startsWith("## ") -> Text(line.removePrefix("## "), fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            line.startsWith("- [x] ") -> Text("☑ " + line.removePrefix("- [x] "), textDecoration = TextDecoration.LineThrough)
+                            line.startsWith("# ") ->
+                                Text(
+                                    line.removePrefix("# "),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 18.sp,
+                                )
+                            line.startsWith("## ") ->
+                                Text(
+                                    line.removePrefix("## "),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                )
+                            line.startsWith("- [x] ") ->
+                                Text(
+                                    "☑ " + line.removePrefix("- [x] "),
+                                    textDecoration = TextDecoration.LineThrough,
+                                )
                             line.startsWith("- [ ] ") -> Text("☐ " + line.removePrefix("- [ ] "))
                             line.startsWith("- ") -> Text("• " + line.removePrefix("- "))
                             else -> Text(line)
@@ -3804,62 +4071,100 @@ private fun EditTask(
                 }
             }
         } else {
-            Field("Description|Описание", b.optString("description"), lines = 3) { set("description", it) }
+            Field("Description|Описание", b.optString("description"), lines = 3) {
+                set("description", it)
+            }
         }
 
         Field("Tags|Теги", taskTags(b).joinToString(", ")) { set("tags", it) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { Field("URL", b.optString("url")) { set("url", it) } }
             if (b.optString("url").startsWith("http")) {
-                TextButton(onClick = { onOpenUri(b.optString("url")) }) { Text(text("Open|Открыть")) }
-            }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { Field("File / SMB / NFS|Файл / SMB / NFS", b.optString("fileUrl")) { set("fileUrl", it) } }
-            if (b.optString("fileUrl").isNotBlank()) {
-                TextButton(onClick = { onOpenUri(b.optString("fileUrl")) }) { Text(text("Open|Открыть")) }
-            }
-        }
-
-        var extrasOpen by remember(taskKey) {mutableStateOf(false)}
-        TextButton(onClick={extrasOpen=!extrasOpen}) {
-            Text(text("Photos and comments|Фото и комментарии")+" · "+((b.optJSONArray("images")?.length()?:0)+(b.optJSONArray("comments")?.length()?:0)))
-        }
-        if(extrasOpen) {
-        Images(state, b) { set("images", it) }
-
-        // Comments
-        Text(text("Comments|Комментарии"), fontWeight = FontWeight.Medium)
-        b.rows("comments").forEach { c ->
-            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(8.dp)) {
-                    Text("${c.optString("author")} · ${c.optString("created")}", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
-                    Text(c.optString("text"), fontSize = 14.sp)
+                TextButton(onClick = { onOpenUri(b.optString("url")) }) {
+                    Text(text("Open|Открыть"))
                 }
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { Field("Add comment…|Добавить комментарий…", newComment) { newComment = it } }
-            TextButton(
-                enabled = newComment.isNotBlank(),
-                onClick = {
-                    val cur = b.rows("comments") + JSONObject().put("id", uuid()).put("author", state.optString("login")).put("text", newComment.trim()).put("created", Instant.now().toString())
-                    set("comments", JSONArray(cur))
-                    newComment = ""
-                },
-            ) { Text("+") }
+            Box(Modifier.weight(1f)) {
+                Field("File / SMB / NFS|Файл / SMB / NFS", b.optString("fileUrl")) {
+                    set("fileUrl", it)
+                }
+            }
+            if (b.optString("fileUrl").isNotBlank()) {
+                TextButton(onClick = { onOpenUri(b.optString("fileUrl")) }) {
+                    Text(text("Open|Открыть"))
+                }
+            }
         }
 
+        var extrasOpen by remember(taskKey) { mutableStateOf(newComment.isNotBlank()) }
+        TextButton(onClick = { extrasOpen = !extrasOpen }) {
+            Text(
+                text("Photos and comments|Фото и комментарии") +
+                    " · " +
+                    ((b.optJSONArray("images")?.length() ?: 0) +
+                        (b.optJSONArray("comments")?.length() ?: 0))
+            )
+        }
+        if (extrasOpen) {
+            Images(state, b) { set("images", it) }
+
+            // Comments
+            Text(text("Comments|Комментарии"), fontWeight = FontWeight.Medium)
+            b.rows("comments").forEach { c ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(8.dp)) {
+                        Text(
+                            "${c.optString("author")} · ${c.optString("created")}",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.outline,
+                        )
+                        Text(c.optString("text"), fontSize = 14.sp)
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    Field("Add comment…|Добавить комментарий…", newComment) { newComment = it }
+                }
+                TextButton(
+                    enabled = newComment.isNotBlank(),
+                    onClick = {
+                        val cur =
+                            b.rows("comments") +
+                                JSONObject()
+                                    .put("id", uuid())
+                                    .put("author", state.optString("login"))
+                                    .put("text", newComment.trim())
+                                    .put("created", Instant.now().toString())
+                        set("comments", JSONArray(cur))
+                        newComment = ""
+                    },
+                ) {
+                    Text("+")
+                }
+            }
         }
         val compAt = b.optNonNullString("completedAt")
         val compCnt = b.optInt("completedCount", 0)
         if (compAt.isNotBlank() || compCnt > 0) {
             val compParts =
                 listOfNotNull(
-                    if (compAt.isNotBlank()) text("Completed|Выполнено") + ": " + compAt.take(16).replace('T', ' ') else null,
+                    if (compAt.isNotBlank())
+                        text("Completed|Выполнено") + ": " + compAt.take(16).replace('T', ' ')
+                    else null,
                     if (compCnt > 0) text("Completions|Раз выполнено") + ": $compCnt" else null,
                 )
-            Text(compParts.joinToString(" · "), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+            Text(
+                compParts.joinToString(" · "),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.outline,
+            )
         }
 
         val dayVal = b.optNonNullString("day")
@@ -3868,10 +4173,11 @@ private fun EditTask(
         val zoneValid =
             zoneVal.isEmpty() ||
                 (zoneVal.length <= 64 &&
-                    zoneVal.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "_+-/" } &&
+                    zoneVal.all {
+                        it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "_+-/"
+                    } &&
                     runCatching { ZoneId.of(zoneVal) }.isSuccess)
-        val timeValid =
-            timeVal.isEmpty() || timeVal.matches(Regex("""^([01]\d|2[0-3]):[0-5]\d$"""))
+        val timeValid = timeVal.isEmpty() || timeVal.matches(Regex("""^([01]\d|2[0-3]):[0-5]\d$"""))
         val recDaily = b.optBoolean("daily")
         val recMaxParsed = recMax.trim().takeIf { it.isNotEmpty() }?.toIntOrNull()
         val recIntParsed = recInterval.trim().takeIf { it.isNotEmpty() }?.toIntOrNull()
@@ -3881,8 +4187,10 @@ private fun EditTask(
                     (recEnd.isBlank() || recEnd.trim().realDate() != null) &&
                     (recMax.isBlank() || (recMaxParsed != null && recMaxParsed in 1..10_000)) &&
                     (activeFreq !in listOf("monthly", "yearly") ||
-                        ((recMonthlyDays.isBlank() || parseMonthlyDaysInput(recMonthlyDays) != null) &&
-                            (recMonthlyWds.isBlank() || parseMonthlyWeekdaysInput(recMonthlyWds) != null))))
+                        ((recMonthlyDays.isBlank() ||
+                            parseMonthlyDaysInput(recMonthlyDays) != null) &&
+                            (recMonthlyWds.isBlank() ||
+                                parseMonthlyWeekdaysInput(recMonthlyWds) != null))))
         val enabled =
             b.optString("title").isNotBlank() &&
                 (dayVal == "" || dayVal.realDate() != null) &&
@@ -3893,33 +4201,52 @@ private fun EditTask(
         Strip {
             Button(
                 onClick = {
-                    val out = b.copyJson()
+                    val out = b.shallowCopy()
                     if (zoneVal.isEmpty()) out.remove("zone") else out.put("zone", zoneVal)
                     if (out.optBoolean("daily")) {
-                        val r = out.optJSONObject("recurrence")?.copyJson() ?: JSONObject().put("mode", "scheduled").put("freq", out.optNonNullString("repeat").ifBlank { "daily" })
+                        val r =
+                            out.optJSONObject("recurrence")?.copyJson()
+                                ?: JSONObject()
+                                    .put("mode", "scheduled")
+                                    .put("freq", out.optNonNullString("repeat").ifBlank { "daily" })
                         r.put("interval", (recIntParsed ?: 1).coerceIn(1, 365))
-                        if (recEnd.isNotBlank() && recEnd.trim().realDate() != null) r.put("endDate", recEnd.trim()) else r.remove("endDate")
-                        recMaxParsed?.takeIf { it in 1..10_000 }?.let { r.put("maxCount", it) } ?: r.remove("maxCount")
+                        if (recEnd.isNotBlank() && recEnd.trim().realDate() != null)
+                            r.put("endDate", recEnd.trim())
+                        else r.remove("endDate")
+                        recMaxParsed?.takeIf { it in 1..10_000 }?.let { r.put("maxCount", it) }
+                            ?: r.remove("maxCount")
                         val freqNow = r.optString("freq")
                         if (freqNow == "monthly" || freqNow == "yearly") {
                             val parsedDays = parseMonthlyDaysInput(recMonthlyDays)
-                            if (parsedDays != null && parsedDays.isNotEmpty()) r.put("monthlyDays", JSONArray(parsedDays))
+                            if (parsedDays != null && parsedDays.isNotEmpty())
+                                r.put("monthlyDays", JSONArray(parsedDays))
                             else if (recMonthlyDays.isBlank()) r.remove("monthlyDays")
                             val parsedWds = parseMonthlyWeekdaysInput(recMonthlyWds)
-                            if (parsedWds != null && parsedWds.isNotEmpty()) r.put("monthlyWeekdays", JSONArray(parsedWds))
+                            if (parsedWds != null && parsedWds.isNotEmpty())
+                                r.put("monthlyWeekdays", JSONArray(parsedWds))
                             else if (recMonthlyWds.isBlank()) r.remove("monthlyWeekdays")
                         }
                         out.put("recurrence", r)
                     }
-                    if (t.optNonNullString("day") != out.optNonNullString("day") || t.optNonNullString("repeat") != out.optNonNullString("repeat")) {
-                        out.put("anchorDay", out.optNonNullString("day").realDate()?.dayOfMonth ?: 1)
+                    if (
+                        t.optNonNullString("day") != out.optNonNullString("day") ||
+                            t.optNonNullString("repeat") != out.optNonNullString("repeat")
+                    ) {
+                        out.put(
+                            "anchorDay",
+                            out.optNonNullString("day").realDate()?.dayOfMonth ?: 1,
+                        )
                     }
                     save(out)
                 },
                 enabled = enabled,
-            ) { Text(text("Save|Сохранить")) }
+            ) {
+                Text(text("Save|Сохранить"))
+            }
             if (t.has("title")) {
-                TextButton(onClick = { save(t.copyJson().put("deleted", !t.optBoolean("deleted"))) }) {
+                TextButton(
+                    onClick = { save(t.copyJson().put("deleted", !t.optBoolean("deleted"))) }
+                ) {
                     Text(if (t.optBoolean("deleted")) text("Restore|Вернуть") else label("trash"))
                 }
             }

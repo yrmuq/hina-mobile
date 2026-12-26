@@ -83,7 +83,7 @@ class DirectSync : Service() {
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (e: Exception) {
-                        if (e.message?.substringBefore(" · ") == "HTTP 401") break
+                        if (isExpiredSession(e.message)) break
                         delay(pause)
                         pause = minOf(120000L, pause * 2)
                     }

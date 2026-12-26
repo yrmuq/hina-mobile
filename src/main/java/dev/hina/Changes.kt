@@ -59,3 +59,30 @@ internal fun privateProject(state: JSONObject, name: String): String =
                     it.optString("owner") == state.optString("id").substringAfterLast('|'))
         }
         .getString("id")
+
+// Apply the small encrypted edits made since the last complete profile save.
+// Never mutate the base object, including its queue, during replay.
+internal fun replayEdits(profile: JSONObject, edits: JSONObject): JSONObject {
+    require(profile.getString("id") == edits.getString("profile"))
+    val tasks = profile.rows("tasks").associateByTo(linkedMapOf()) { it.getString("id") }
+    val commands = profile.rows("pending").toMutableList()
+    val front = linkedSetOf<String>()
+    for (entry in edits.getJSONArray("entries").rows()) {
+        for (row in entry.getJSONArray("tasks").rows()) {
+            val id = row.getString("id")
+            tasks[id] = row
+            if (entry.getBoolean("promote")) {
+                front.remove(id)
+                front.add(id)
+            }
+        }
+        commands.addAll(entry.getJSONArray("pending").rows())
+    }
+    val promoted = front.toList().asReversed().map { tasks.remove(it)!! }
+    return profile
+        .shallowCopy()
+        .put("tasks", JSONArray(promoted + tasks.values))
+        .put("pending", JSONArray(commands))
+}
+
+internal fun isExpiredSession(message: String?) = message?.substringBefore(" · ") == "HTTP 401"

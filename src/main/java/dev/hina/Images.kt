@@ -220,12 +220,11 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                                                             )
                                                             .toString()
                                                     try {
-                                                        store.picture(
-                                                            profile,
+                                                        store.picture(state,
                                                             "images/$uid?thumb=1",
                                                         )
                                                     } catch (_: FileNotFoundException) {
-                                                        store.picture(profile, "images/$uid")
+                                                        store.picture(state, "images/$uid")
                                                     }
                                                 }
                                                 else -> return@runCatching null
@@ -280,7 +279,7 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                     withContext(Dispatchers.IO) {
                         val bmp =
                             runCatching {
-                                    val bytes = store.picture(profile, "images/$previewId")
+                                    val bytes = store.picture(state, "images/$previewId")
                                     val opts =
                                         BitmapFactory.Options().apply { inJustDecodeBounds = true }
                                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
