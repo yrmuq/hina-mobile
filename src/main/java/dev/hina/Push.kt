@@ -173,7 +173,7 @@ class HinaFirebaseService : FirebaseMessagingService() {
         val ctx = applicationContext
         PushManager.cacheFcmToken(ctx, token)
         val mode = ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE).getString("push_mode", "periodic")
-        if (mode == "fcm") {
+        if (mode == "fcm" && token.isNotBlank()) {
             val current=PushManager.guard(ctx,"fcm")
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 runCatching { Store(ctx).registerPush("fcm", token,current) }
