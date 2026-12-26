@@ -65,20 +65,25 @@ class DirectSync : Service() {
         PushManager.setStatus(applicationContext, "active")
         worker.launch {
             val store = Store(applicationContext)
+            var lastCursor = -1L
             var remaining = 0
             var pause = 3000L
             try {
                 while (isActive) {
                     try {
                         if (remaining <= 0 || store.awaitUpdate()) {
-                            if (store.sync().optString("id") == "local") break
+                            val state=store.sync()
+                            if (state.optString("id") == "local") break
+                            val cursor=state.optLong("cursor")
+                            if(cursor==lastCursor) delay(3000L)
+                            lastCursor=cursor
                             remaining = 5
                         } else remaining--
                         pause = 3000L
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (e: Exception) {
-                        if (e.message == "HTTP 401") break
+                        if (e.message?.substringBefore(" · ") == "HTTP 401") break
                         delay(pause)
                         pause = minOf(120000L, pause * 2)
                     }

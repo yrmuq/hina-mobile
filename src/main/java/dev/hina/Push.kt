@@ -57,16 +57,23 @@ object PushManager {
             .apply()
     }
 
+    fun guard(ctx:Context, expected:String): ()->Boolean {
+        val prefs=ctx.getSharedPreferences("hina_prefs",Context.MODE_PRIVATE)
+        val stamp=prefs.getString("push_stamp",null)
+        return {prefs.getString("push_mode","periodic")==expected && stamp==prefs.getString("push_stamp",null)}
+    }
+
     fun applyTransport(ctx: Context, mode: String) {
         val prefs = ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putString("push_mode", mode).apply()
+        prefs.edit().putString("push_mode", mode).putString("push_stamp",uuid()).apply()
+        val current=guard(ctx,mode)
         val directIntent = Intent(ctx, DirectSync::class.java)
         when (mode) {
             "direct" -> {
                 runCatching { UnifiedPush.unregister(ctx) }
-                scope.launch { runCatching { Store(ctx).registerPush("off", null) } }
+                scope.launch { runCatching { Store(ctx).registerPush("off", null,current) } }
                 runCatching { ctx.startForegroundService(directIntent) }
-                    .onFailure { setStatus(ctx, "error") }
+                    .onFailure { if(current()) setStatus(ctx, "error") }
             }
             "unifiedpush" -> {
                 ctx.stopService(directIntent)
@@ -87,6 +94,7 @@ object PushManager {
                     runCatching {
                         val store = Store(ctx)
                         val cfg = store.fetchPushConfig()
+                        if(!current()) return@runCatching
                         val fb = cfg.optJSONObject("firebase") ?: run {
                             setStatus(ctx, "not_configured")
                             return@runCatching
@@ -97,25 +105,25 @@ object PushManager {
                         }
                         app.get(FirebaseMessaging::class.java).token
                             .addOnSuccessListener { tok ->
-                                if (initGen != firebaseInitGen) return@addOnSuccessListener
+                                if (!current() || initGen != firebaseInitGen) return@addOnSuccessListener
                                 cacheFcmToken(ctx, tok)
                                 scope.launch {
-                                    runCatching { store.registerPush("fcm", tok) }
-                                        .onSuccess { setStatus(ctx, "ok") }
-                                        .onFailure { setStatus(ctx, "error") }
+                                    runCatching { store.registerPush("fcm", tok,current) }
+                                        .onSuccess { if(current()) setStatus(ctx, "ok") }
+                                        .onFailure { if(current()) setStatus(ctx, "error") }
                                 }
                             }
                             .addOnFailureListener {
-                                if (initGen != firebaseInitGen) return@addOnFailureListener
+                                if (!current() || initGen != firebaseInitGen) return@addOnFailureListener
                                 setStatus(ctx, "error")
                             }
-                    }.onFailure { setStatus(ctx, "error") }
+                    }.onFailure { if(current()) setStatus(ctx, "error") }
                 }
             }
             else -> {
                 ctx.stopService(directIntent)
                 runCatching { UnifiedPush.unregister(ctx) }
-                scope.launch { runCatching { Store(ctx).registerPush("off", null) } }
+                scope.launch { runCatching { Store(ctx).registerPush("off", null,current) } }
                 setStatus(ctx, "periodic")
             }
         }
@@ -123,7 +131,7 @@ object PushManager {
 
     private fun initFirebase(ctx: Context, fb: JSONObject): Pair<FirebaseApp, Long>? {
         val projectId = fb.optString("project").trim()
-        val isDev = (ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val isDev = BuildConfig.BUILD_TYPE=="dev" || (ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val appId = selectFirebaseAppId(fb.optString("appId"), fb.optString("devAppId"), isDev)
         val senderId = fb.optString("sender").trim().ifEmpty { fb.optString("messagingSenderId").trim() }
         val apiKey = fb.optString("apiKey").trim()
@@ -166,8 +174,9 @@ class HinaFirebaseService : FirebaseMessagingService() {
         PushManager.cacheFcmToken(ctx, token)
         val mode = ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE).getString("push_mode", "periodic")
         if (mode == "fcm") {
+            val current=PushManager.guard(ctx,"fcm")
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                runCatching { Store(ctx).registerPush("fcm", token) }
+                runCatching { Store(ctx).registerPush("fcm", token,current) }
             }
         }
     }
@@ -180,12 +189,14 @@ class HinaFirebaseService : FirebaseMessagingService() {
 class HinaUnifiedPushReceiver : MessagingReceiver() {
     override fun onNewEndpoint(context: Context, endpoint: PushEndpoint, instance: String) {
         val appCtx = context.applicationContext
+        val current = PushManager.guard(appCtx,"unifiedpush")
+        if(!current()) return
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                runCatching { Store(appCtx).registerPush("ntfy", endpoint.url) }
-                    .onSuccess { PushManager.setStatus(appCtx, "ok") }
-                    .onFailure { PushManager.setStatus(appCtx, "error") }
+                runCatching { Store(appCtx).registerPush("ntfy", endpoint.url,current) }
+                    .onSuccess { if(current()) PushManager.setStatus(appCtx, "ok") }
+                    .onFailure { if(current()) PushManager.setStatus(appCtx, "error") }
             } finally {
                 pending.finish()
             }
@@ -199,11 +210,13 @@ class HinaUnifiedPushReceiver : MessagingReceiver() {
 
     override fun onUnregistered(context: Context, instance: String) {
         val appCtx = context.applicationContext
+        val current = PushManager.guard(appCtx,"unifiedpush")
+        if(!current()) return
         PushManager.setStatus(appCtx, "unregistered")
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                runCatching { Store(appCtx).registerPush("off", null) }
+                runCatching { Store(appCtx).registerPush("off", null,current) }
             } finally {
                 pending.finish()
             }
@@ -211,6 +224,6 @@ class HinaUnifiedPushReceiver : MessagingReceiver() {
     }
 
     override fun onRegistrationFailed(context: Context, reason: FailedReason, instance: String) {
-        PushManager.setStatus(context.applicationContext, "error")
+        if(PushManager.guard(context,"unifiedpush")()) PushManager.setStatus(context.applicationContext, "error")
     }
 }

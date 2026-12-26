@@ -8,6 +8,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
@@ -57,7 +59,7 @@ internal fun photoRequest(s: JSONObject, path: String, bytes: ByteArray? = null)
         }
         val code = conn.responseCode
         if (code == 404) throw FileNotFoundException("HTTP 404")
-        check(code == 200)
+        check(code == 200) { "HTTP $code" }
         return conn.inputStream.use(::readBounded)
     } finally {
         conn.disconnect()
@@ -181,11 +183,19 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
             }
         },
     )
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
-        list.forEachIndexed { i, p ->
+    val cache = remember(profile) {
+        object : android.util.LruCache<String,Bitmap>(8*1024*1024) {
+            override fun sizeOf(key:String,value:Bitmap) = value.allocationByteCount
+        }
+    }
+    LazyRow {
+        itemsIndexed(list) { i, p ->
             Column(Modifier.width(150.dp)) {
                 val image by
                     produceState<Bitmap?>(null, profile, local, p.toString()) {
+                        val key = p.toString()
+                        value = cache.get(key)
+                        if (value != null) return@produceState
                         value =
                             withContext(Dispatchers.IO) {
                                 runCatching {
@@ -231,7 +241,7 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                                         opts.inJustDecodeBounds = false
                                         opts.inSampleSize =
                                             maxOf(1, opts.outWidth / 400, opts.outHeight / 400)
-                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.also {cache.put(key,it)}
                                     }
                                     .getOrNull()
                             }

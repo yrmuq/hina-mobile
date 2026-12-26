@@ -16,6 +16,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -483,6 +484,9 @@ private fun Planner(
     val screenProtected = secureEverywhere || screen == "settings" || (infoBanner.isNotEmpty() && infoBannerSensitive)
     LaunchedEffect(screenProtected) { onScreenPrivacyChange(screenProtected) }
     val profile = state.optString("id")
+    var editingExisting by remember(profile) { mutableStateOf(false) }
+    var staged by remember(profile,draft) { mutableStateOf(emptyList<JSONObject>()) }
+    var refreshAgain by remember(profile) { mutableStateOf(false) }
     val online = profile.isNotEmpty() && profile != "local"
     val projects = remember(state) { state.rows("projects") }
     val tasks = remember(state) { state.rows("tasks") }
@@ -543,19 +547,20 @@ private fun Planner(
     val current = projects.find { it.optString("id") == view && view !in tabs }
 
     fun refresh() {
-        if (busy) return
+        if (busy) { refreshAgain = true; return }
         busy = true
         scope.launch {
             try {
-                state =
-                    withContext(Dispatchers.IO) {
-                        store.sync()
-                        store.load()
-                    }
+                do {
+                    refreshAgain=false
+                    val snapshot=state
+                    val synced=withContext(Dispatchers.IO) {store.sync()}
+                    if(state === snapshot && synced.optString("id")==profile) state=synced
+                } while(refreshAgain && profile==state.optString("id"))
                 status = ""
             } catch (e: Exception) {
                 status =
-                    when (e.message) {
+                    when (e.message?.substringBefore(" · ")) {
                         "HTTP 401" -> text("Session expired. Sign in again.|Сессия истекла. Войди снова.")
                         "HTTP 403" -> text("Access denied|Нет доступа")
                         "HTTP 409" -> text("Conflict · local draft kept|Конфликт · локальная версия сохранена")
@@ -582,7 +587,7 @@ private fun Planner(
         }
     }
 
-    fun save(b: JSONObject, closeScreen: Boolean = true) {
+    fun save(b: JSONObject, closeScreen: Boolean = true, original:JSONObject?=null, children:List<JSONObject> = emptyList()) {
         val item = b.copyJson()
         val p = item.optString("project")
         val dated = item.optNonNullString("day").isNotBlank()
@@ -591,7 +596,7 @@ private fun Planner(
             if (p == bound("date") && !dated) item.put("project", bound("inbox"))
         }
         val defTime = state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" } ?: "09:00"
-        runEdit(closeScreen) { store.edit(profile, item).also { schedule(ctx, profile, item, defTime) } }
+        runEdit(closeScreen) { store.edit(profile, item, original=original, children=children).also { result -> result.rows("tasks").firstOrNull{it.optString("id")==item.optString("id")}?.let { schedule(ctx, profile, it, defTime) } } }
     }
 
     LaunchedEffect(profile) {
@@ -621,12 +626,13 @@ private fun Planner(
             val isUrl = body.startsWith("http://") || body.startsWith("https://")
             val targetId = bound("inbox")
             shareTargetWarning = projects.any { it.optString("id") == targetId && it.optBoolean("shared") }
+            editingExisting=false
             draft =
                 JSONObject()
                     .put("id", uuid())
                     .put("title", if (subject.isNotEmpty()) subject else body.take(120))
                     .put("url", if (isUrl) body else "")
-                    .put("description", if (!isUrl && subject.isNotEmpty()) body else "")
+                    .put("description", if (!isUrl && (subject.isNotEmpty() || body.length>120)) body else "")
                     .put("project", targetId)
                     .put("priority", 4)
             screen = "edit"
@@ -1011,8 +1017,12 @@ private fun Planner(
     val collapsedSnapshot = collapsedTasks.toMap()
     val expandedDateSnapshot = expandedDateTasks.toMap()
     val showAllSnapshot = showAllSubtasksTasks.toMap()
+    val visibleChildren = remember(selected,view,query,liveChildrenByParent) {
+        if(view in setOf("trash","completed") || query.isNotBlank() || view.startsWith("tag:")) selected.groupBy {it.optNonNullString("parent")}
+        else liveChildrenByParent
+    }
     val treeData: Pair<List<Pair<JSONObject, Int>>, Map<String, Int>> =
-        remember(selected, liveChildrenByParent, isDateView, collapsedSnapshot, expandedDateSnapshot, showAllSnapshot) {
+        remember(selected, visibleChildren, isDateView, collapsedSnapshot, expandedDateSnapshot, showAllSnapshot) {
             val visIds = selected.map { it.optString("id") }.toSet()
             val roots = selected.filter { t ->
                 val par = t.optNonNullString("parent")
@@ -1036,7 +1046,7 @@ private fun Planner(
                     if (isDateView) expandedDateSnapshot[cid] == true
                     else collapsedSnapshot[cid] != true
                 if (isExp) {
-                    val ch = liveChildrenByParent[cid].orEmpty()
+                    val ch = visibleChildren[cid].orEmpty()
                     if (ch.isNotEmpty()) {
                         val ownDay = node.task.optNonNullString("day")
                         val effDay = ownDay.ifEmpty { node.effParentDay }
@@ -1542,6 +1552,7 @@ private fun Planner(
                                     "tomorrow", "next" -> today.plusDays(1).toString()
                                     else -> ""
                                 }
+                            editingExisting=false
                             draft =
                                 JSONObject()
                                     .put("id", uuid())
@@ -1809,7 +1820,10 @@ private fun Planner(
                                         runEdit(false) {
                                             store.sync()
                                             store.undoTask(prevTask.getString("id"))
+                                            store.sync()
                                         }
+                                    } else if(profile=="local" && prevTask.optBoolean("daily") && !prevTask.optBoolean("done") && taskById[prevTask.optString("id")]?.optBoolean("done")==true) {
+                                        runEdit(false) {store.undoLocal(profile,prevTask).also {rescheduleAll(ctx)}}
                                     } else {
                                         save(prevTask, closeScreen = false)
                                     }
@@ -2132,6 +2146,8 @@ private fun Planner(
                             allTasks = tasks,
                             taskById = taskById,
                             childrenByParent = liveChildrenByParent,
+                            staged = staged,
+                            removeStaged = { staged=staged-it },
                             shareWarning = shareTargetWarning,
                             onOpenUri = { uri ->
                                 val resolved = resolveMappedFileUri(uri, actCtx)
@@ -2143,6 +2159,7 @@ private fun Planner(
                             },
                             onOpenTask = { target ->
                                 shareTargetWarning = false
+                                editingExisting=true
                                 draft = target
                                 screen = "edit"
                             },
@@ -2169,7 +2186,7 @@ private fun Planner(
                                     rec.remove("completedCount")
                                     child.put("recurrence", rec)
                                 }
-                                save(child, closeScreen = false)
+                                if(editingExisting) save(child, closeScreen = false) else staged=staged+child
                             },
                             save = {
                                 shareTargetWarning = false
@@ -2181,11 +2198,11 @@ private fun Planner(
                                 ) {
                                     lastUndo = Triple(orig.optString("title"), orig.copyJson(), false)
                                 }
-                                save(it)
+                                save(it, original=if(editingExisting) draft else null, children=staged)
                             },
                         )
                     else -> {
-                        val directChildParents = liveChildrenByParent.keys
+                        val directChildParents = visibleChildren.keys
                         val memberColors =
                             remember(projects) {
                                 val m = HashMap<Pair<String, String>, Color>()
@@ -2210,29 +2227,23 @@ private fun Planner(
                             )
                         }
                         val todayStr = today.toString()
-                        val curLang = UiLang.pref
-                        val rowMetaById =
-                            remember(orderedSelected, selected, projectById, taskById, childCounts, memberColors, today, view, query, isFlatView, defaultOnSurface, defaultOutline, curLang) {
-                                val idxMap = HashMap<String, Int>(selected.size)
-                                selected.forEachIndexed { idx, row -> idxMap[row.optString("id")] = idx }
-                                val m = HashMap<String, TaskRowMeta>(orderedSelected.size)
-                                var seenOverdue = false
-                                var seenToday = false
-                                for ((t, depth) in orderedSelected) {
-                                    val tid = t.optString("id")
-                                    val day = t.optNonNullString("day")
-                                    val done = t.optBoolean("done")
-                                    val late = day.isNotEmpty() && day < todayStr && !done
-                                    val header =
-                                        if (depth == 0 && view == "today" && query.isEmpty()) {
-                                            if (late && !seenOverdue) {
-                                                seenOverdue = true
-                                                text("Overdue|Просроченные")
-                                            } else if (!late && !seenToday) {
-                                                seenToday = true
-                                                label("today")
-                                            } else null
-                                        } else null
+                        val idxMap = remember(selected) { selected.mapIndexed { i,t -> t.getString("id") to i }.toMap() }
+                        val headers = remember(orderedSelected,view,query,todayStr) {
+                            val first = mutableMapOf<Boolean,String>()
+                            if(view=="today" && query.isEmpty()) for((row,depth) in orderedSelected) {
+                                if(depth!=0) continue
+                                val day=row.optNonNullString("day")
+                                first.putIfAbsent(day.isNotEmpty() && day<todayStr && !row.optBoolean("done"), row.getString("id"))
+                                if(first.size==2) break
+                            }
+                            first
+                        }
+                        fun rowMeta(t:JSONObject):TaskRowMeta {
+                                    val tid=t.getString("id")
+                                    val day=t.optNonNullString("day")
+                                    val done=t.optBoolean("done")
+                                    val late=day.isNotEmpty() && day<todayStr && !done
+                                    val header=if(headers[late]!=tid) null else if(late) text("Overdue|Просроченные") else label("today")
                                     val byName = t.optNonNullString("byName")
                                     val strikeColor =
                                         if (done && byName.isNotEmpty()) {
@@ -2290,8 +2301,7 @@ private fun Planner(
                                         )
                                             .filter { it.isNotBlank() }
                                             .joinToString(" · ")
-                                    m[tid] =
-                                        TaskRowMeta(
+                                    return TaskRowMeta(
                                             id = tid,
                                             title = t.optString("title"),
                                             day = day,
@@ -2305,9 +2315,7 @@ private fun Planner(
                                             subtitle = sub,
                                             selectedIndex = idxMap[tid] ?: -1,
                                         )
-                                }
-                                m
-                            }
+                        }
                         val taskCardShape = remember { RoundedCornerShape(14.dp) }
                         val stepPx = with(LocalDensity.current) { 56.dp.toPx() }
                         val latestSelected = rememberUpdatedState(selected)
@@ -2357,7 +2365,7 @@ private fun Planner(
                                 contentType = { "task" },
                             ) { (t, depth) ->
                                 val tidStr = t.getString("id")
-                                val meta = rowMetaById[tidStr] ?: return@items
+                                val meta = rowMeta(t)
                                 meta.sectionHeader?.let { hdr ->
                                     Text(
                                         hdr,
@@ -2372,6 +2380,7 @@ private fun Planner(
                                         Modifier.fillMaxWidth()
                                             .padding(start = (depth * 20).dp)
                                             .clickable {
+                                                editingExisting=true
                                                 draft = t
                                                 screen = "edit"
                                             },
@@ -2461,40 +2470,20 @@ private fun Planner(
                                                         .pointerInput(tidStr) {
                                                             var dragAcc = 0f
                                                             detectVerticalDragGestures(
-                                                                onDragEnd = { dragAcc = 0f },
-                                                                onDragCancel = { dragAcc = 0f },
-                                                            ) { _, dragAmount ->
-                                                                dragAcc += dragAmount
-                                                                val dir =
-                                                                    when {
-                                                                        dragAcc >= stepPx -> 1
-                                                                        dragAcc <= -stepPx -> -1
-                                                                        else -> 0
-                                                                    }
-                                                                if (dir != 0) {
-                                                                    dragAcc = 0f
-                                                                    val listNow = latestSelected.value
-                                                                    val from = listNow.indexOfFirst { it.optString("id") == tidStr }
-                                                                    val to = from + dir
-                                                                    if (from in listNow.indices && to in listNow.indices) {
-                                                                        val mutable = listNow.toMutableList()
-                                                                        val moved = mutable.removeAt(from)
-                                                                        mutable.add(to, moved)
-                                                                        val curState = state
-                                                                        val prevOrders = listNow.associate { it.optString("id") to it.optString("sortOrder", "n") }
-                                                                        runEdit(false) {
-                                                                            var out = curState
-                                                                            mutable.forEachIndexed { idx, row ->
-                                                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
-                                                                                if (prevOrders[row.optString("id")] != nextSort) {
-                                                                                    out = store.edit(profile, row.copyJson().put("sortOrder", nextSort))
-                                                                                }
-                                                                            }
-                                                                            out
+                                                                onDragEnd = {
+                                                                    val rows=latestSelected.value.map { it.getString("id") }.toMutableList()
+                                                                    val from=rows.indexOf(tidStr)
+                                                                    if(from>=0) {
+                                                                        val to=(from+(dragAcc/stepPx).toInt()).coerceIn(rows.indices)
+                                                                        if(from!=to) {
+                                                                            rows.add(to,rows.removeAt(from))
+                                                                            runEdit(false) {store.reorder(profile,rows)}
                                                                         }
                                                                     }
-                                                                }
-                                                            }
+                                                                    dragAcc=0f
+                                                                },
+                                                                onDragCancel = {dragAcc=0f},
+                                                            ) { _, amount -> dragAcc+=amount }
                                                         },
                                             )
                                             if (curIdx > 0) {
@@ -2504,18 +2493,8 @@ private fun Planner(
                                                         val mutable = listNow.toMutableList()
                                                         val moved = mutable.removeAt(curIdx)
                                                         mutable.add(curIdx - 1, moved)
-                                                        val curState = state
-                                                        val prevOrders = listNow.associate { it.optString("id") to it.optString("sortOrder", "n") }
-                                                        runEdit(false) {
-                                                            var out = curState
-                                                            mutable.forEachIndexed { idx, row ->
-                                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
-                                                                if (prevOrders[row.optString("id")] != nextSort) {
-                                                                    out = store.edit(profile, row.copyJson().put("sortOrder", nextSort))
-                                                                }
-                                                            }
-                                                            out
-                                                        }
+                                                        val ids = mutable.map { it.getString("id") }
+                                                        runEdit(false) {store.reorder(profile,ids)}
                                                     },
                                                     modifier = Modifier.size(28.dp),
                                                 ) { Text("↑", fontSize = 12.sp) }
@@ -2527,18 +2506,8 @@ private fun Planner(
                                                         val mutable = listNow.toMutableList()
                                                         val moved = mutable.removeAt(curIdx)
                                                         mutable.add(curIdx + 1, moved)
-                                                        val curState = state
-                                                        val prevOrders = listNow.associate { it.optString("id") to it.optString("sortOrder", "n") }
-                                                        runEdit(false) {
-                                                            var out = curState
-                                                            mutable.forEachIndexed { idx, row ->
-                                                                val nextSort = String.format(Locale.ROOT, "%06d", idx)
-                                                                if (prevOrders[row.optString("id")] != nextSort) {
-                                                                    out = store.edit(profile, row.copyJson().put("sortOrder", nextSort))
-                                                                }
-                                                            }
-                                                            out
-                                                        }
+                                                        val ids = mutable.map { it.getString("id") }
+                                                        runEdit(false) {store.reorder(profile,ids)}
                                                     },
                                                     modifier = Modifier.size(28.dp),
                                                 ) { Text("↓", fontSize = 12.sp) }
@@ -3389,6 +3358,8 @@ private fun EditTask(
     onOpenTask: (JSONObject) -> Unit,
     onToggleChild: (JSONObject, Boolean) -> Unit,
     onDeleteChild: (JSONObject) -> Unit,
+    staged:List<JSONObject>,
+    removeStaged:(JSONObject)->Unit,
     onCreateChild: (JSONObject, String) -> Unit,
     save: (JSONObject) -> Unit,
 ) {
@@ -3397,7 +3368,7 @@ private fun EditTask(
     var mdPreview by remember(taskKey) { mutableStateOf(false) }
     var newComment by remember(taskKey) { mutableStateOf("") }
     fun set(k: String, v: Any) {
-        b = b.copyJson().put(k, v)
+        b = b.shallowCopy().put(k, v)
     }
 
     val rec = b.optJSONObject("recurrence")
@@ -3442,8 +3413,8 @@ private fun EditTask(
             }
         }
         Field("Title|Задача", b.optString("title")) { set("title", it) }
-        Strip {
-            projects.forEach { p ->
+        LazyRow(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+            items(projects) { p ->
                 FilterChip(
                     b["project"] == p["id"],
                     { set("project", p["id"]) },
@@ -3464,6 +3435,12 @@ private fun EditTask(
         Field("Time HH:mm|Время ЧЧ:ММ", b.optNonNullString("time")) { set("time", it) }
         Field("Timezone (optional)|Часовой пояс (опционально)", b.optNonNullString("zone")) { set("zone", it) }
 
+        val activeFreq = if (b.optBoolean("daily")) b.optJSONObject("recurrence")?.optNonNullString("freq")?.ifBlank { null } ?: b.optNonNullString("repeat").ifBlank { "daily" } else ""
+        var remindersOpen by remember(taskKey) {mutableStateOf(false)}
+        TextButton(onClick={remindersOpen=!remindersOpen}) {
+            Text(text("Reminders|Напоминания")+" · "+(b.optJSONArray("reminders")?.length() ?: if(b.optNonNullString("offset").isEmpty()) 0 else 1))
+        }
+        if(remindersOpen) {
         val existingRems: List<Int> =
             b.optJSONArray("reminders")?.let { arr ->
                 (0 until arr.length()).map { arr.optInt(it) }.filter { it in 0..5_256_000 }
@@ -3519,6 +3496,7 @@ private fun EditTask(
         }
 
         // Priority & Color swatches
+        }
         Strip {
             (1..4).forEach { i ->
                 FilterChip(b.optInt("priority", 4) == i, { set("priority", i) }, { Text("P$i") })
@@ -3541,7 +3519,9 @@ private fun EditTask(
         }
 
         // Full Recurrence
-        val activeFreq = if (b.optBoolean("daily")) b.optJSONObject("recurrence")?.optNonNullString("freq")?.ifBlank { null } ?: b.optNonNullString("repeat").ifBlank { "daily" } else ""
+        var repeatOpen by remember(taskKey) {mutableStateOf(false)}
+        TextButton(onClick={repeatOpen=!repeatOpen}) { Text(text("Repeat|Повтор")+" "+activeFreq) }
+        if(repeatOpen) {
         Strip {
             listOf("" to "Once|Один раз", "daily" to "Daily|Ежедневно", "weekly" to "Weekly|Еженедельно", "monthly" to "Monthly|Ежемесячно", "yearly" to "Yearly|Ежегодно").forEach { (period, caption) ->
                 FilterChip(
@@ -3671,13 +3651,27 @@ private fun EditTask(
             }
         }
 
+        }
+        var navigate by remember(taskKey) {mutableStateOf<JSONObject?>(null)}
+        val initialRule=remember(taskKey){listOf(recInterval,recEnd,recMax,recMonthlyDays,recMonthlyWds)}
+        fun follow(target:JSONObject) {
+            if(b.toString()!=t.toString() || newComment.isNotBlank() || staged.isNotEmpty() ||
+                initialRule!=listOf(recInterval,recEnd,recMax,recMonthlyDays,recMonthlyWds)) navigate=target
+            else onOpenTask(target)
+        }
+        navigate?.let {target ->
+            AlertDialog(onDismissRequest={navigate=null},
+                title={Text(text("Discard unsaved changes?|Отменить несохранённые изменения?"))},
+                confirmButton={TextButton(onClick={navigate=null;onOpenTask(target)}) {Text(text("Discard and open|Отменить и открыть"))}},
+                dismissButton={TextButton(onClick={navigate=null}){Text(text("Keep editing|Продолжить правку"))}})
+        }
         // Parent link / lazy searchable reparent selector (O(1) lookup, candidates built only when opened)
         val parentTaskId = b.optNonNullString("parent")
         var parentPickerOpen by remember(taskKey) { mutableStateOf(false) }
         var reparentQuery by remember(taskKey) { mutableStateOf("") }
         if (parentTaskId.isNotEmpty()) {
             taskById[parentTaskId]?.let { par ->
-                TextButton(onClick = { onOpenTask(par) }) {
+                TextButton(onClick = { follow(par) }) {
                     Text("← ${par.optString("title")}")
                 }
             }
@@ -3747,6 +3741,9 @@ private fun EditTask(
         // All subtasks shown on demand regardless of date or recurrence
         var subtasksOpen by remember(taskKey) { mutableStateOf(false) }
         var child by remember(taskKey) { mutableStateOf("") }
+        staged.forEach { pending ->
+            TextButton(onClick={ removeStaged(pending) }) { Text("× "+pending.optString("title")) }
+        }
         val children = childrenByParent[b.optString("id")].orEmpty()
         OutlinedButton(onClick = { subtasksOpen = !subtasksOpen }) {
             Text(
@@ -3767,7 +3764,7 @@ private fun EditTask(
                             append(item.optString("title"))
                             if (item.optNonNullString("day").isNotEmpty()) append(" · ${item.optNonNullString("day")}")
                         },
-                        Modifier.weight(1f).clickable { onOpenTask(item) },
+                        Modifier.weight(1f).clickable { follow(item) },
                     )
                     TextButton({ onDeleteChild(item) }) { Text("×") }
                 }
@@ -3824,6 +3821,11 @@ private fun EditTask(
             }
         }
 
+        var extrasOpen by remember(taskKey) {mutableStateOf(false)}
+        TextButton(onClick={extrasOpen=!extrasOpen}) {
+            Text(text("Photos and comments|Фото и комментарии")+" · "+((b.optJSONArray("images")?.length()?:0)+(b.optJSONArray("comments")?.length()?:0)))
+        }
+        if(extrasOpen) {
         Images(state, b) { set("images", it) }
 
         // Comments
@@ -3848,6 +3850,7 @@ private fun EditTask(
             ) { Text("+") }
         }
 
+        }
         val compAt = b.optNonNullString("completedAt")
         val compCnt = b.optInt("completedCount", 0)
         if (compAt.isNotBlank() || compCnt > 0) {
