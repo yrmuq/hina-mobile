@@ -86,3 +86,7 @@ internal fun replayEdits(profile: JSONObject, edits: JSONObject): JSONObject {
 }
 
 internal fun isExpiredSession(message: String?) = message?.substringBefore(" · ") == "HTTP 401"
+
+internal fun newerProfile(current: JSONObject, incoming: JSONObject): Boolean =
+    incoming.optString("id") == current.optString("id") &&
+        incoming.optLong("_revision", 0) > current.optLong("_revision", -1)

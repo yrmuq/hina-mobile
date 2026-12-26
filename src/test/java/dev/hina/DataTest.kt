@@ -82,4 +82,13 @@ class DataTest {
             )
         assertEquals("mine", privateProject(state, "inbox"))
     }
+
+    @Test
+    fun onlyNewerResultsFromTheActiveAccountReachTheList() {
+        val current = JSONObject().put("id", "u").put("_revision", 5)
+        assertFalse(newerProfile(current, current.copyJson().put("_revision", 4)))
+        assertFalse(newerProfile(current, current.copyJson()))
+        assertFalse(newerProfile(current, JSONObject().put("id", "v").put("_revision", 6)))
+        assertTrue(newerProfile(current, current.copyJson().put("_revision", 6)))
+    }
 }

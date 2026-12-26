@@ -9,3 +9,4 @@
 - `CalDavImport.kt` performs one-time read-only CalDAV discovery and bulk VTODO import over raw TLS/HTTP sockets (no sync or stored credentials) with safe XML parsing, cross-list `RELATED-TO` subtask linking, and project-name reuse.
 - Changes.kt handles stale editor merges, field clears, private copy targets and trash branch selection. Android dev APKs use a release-based dev build type and retain the development signing key and Firebase ID.
 - Store.saveRows records small task edits with their queued mutations under a separate encrypted profile key. Changes.replayEdits restores those edits over an unchanged profile. A full save checkpoints both in one transaction. LinkedDraft retains unsaved edits within the active profile in memory.
+- Background synchronization publishes changed profiles to the planner. The planner checks account and in-process revision before replacing its visible state.

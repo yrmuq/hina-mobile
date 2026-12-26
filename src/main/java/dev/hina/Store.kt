@@ -223,7 +223,11 @@ class Store(private val ctx: Context) {
     companion object {
         private val serial = Mutex()
         private val network = Mutex()
-        private val revision=java.util.concurrent.atomic.AtomicLong()
+        private val revision = java.util.concurrent.atomic.AtomicLong()
+        internal val synchronizedProfiles = kotlinx.coroutines.flow.MutableSharedFlow<JSONObject>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+        )
     }
 
     private val db: SQLiteDatabase by lazy {
@@ -1570,7 +1574,10 @@ class Store(private val ctx: Context) {
             latest = next
             if (nextPending >= remPending && nextCreate >= remCreate) break
         }
-        if (before != revision.get()) HinaWidgetProvider.refreshAll(ctx)
+        if (before != revision.get()) {
+            HinaWidgetProvider.refreshAll(ctx)
+            synchronizedProfiles.tryEmit(latest)
+        }
         return latest
     }
 

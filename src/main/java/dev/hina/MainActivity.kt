@@ -487,7 +487,7 @@ private fun Planner(
     val linkedDrafts=remember(profile){mutableMapOf<String,LinkedDraft>()}
     var editingExisting by remember(profile) { mutableStateOf(false) }
     var staged by remember(profile,draft) { mutableStateOf(emptyList<JSONObject>()) }
-    var refreshAgain by remember(profile) { mutableStateOf(false) }
+    var refreshAgain by remember { mutableStateOf(false) }
     val online = profile.isNotEmpty() && profile != "local"
     val projects = remember(state) { state.rows("projects") }
     val tasks = remember(state) { state.rows("tasks") }
@@ -556,8 +556,8 @@ private fun Planner(
                     refreshAgain=false
                     val snapshot=state
                     val synced=withContext(Dispatchers.IO) {store.sync()}
-                    if(state === snapshot && synced.optString("id")==profile && synced.optLong("_revision")!=snapshot.optLong("_revision",-1)) state=synced
-                } while(refreshAgain && profile==state.optString("id"))
+                    if (state === snapshot && newerProfile(snapshot, synced)) state = synced
+                } while (refreshAgain && state.optString("id") != "local")
                 status = ""
             } catch (e: Exception) {
                 status =
@@ -601,8 +601,12 @@ private fun Planner(
     }
 
     LaunchedEffect(profile) {
+        lastUndo = null
         if (online) {
             localCount = withContext(Dispatchers.IO) { runCatching { store.localTaskCount() }.getOrDefault(0) }
+            Store.synchronizedProfiles.collect { updated ->
+                if (newerProfile(state, updated)) state = updated
+            }
         }
     }
 
@@ -613,9 +617,11 @@ private fun Planner(
             status = e.message?.takeIf { it.startsWith("HINA-") } ?: "HINA-MOB01 " + text("Failed to load profile|Не удалось загрузить профиль")
             return@LaunchedEffect
         }
+        var first = true
         while (true) {
             today = LocalDate.now()
-            if (state.optString("id") != "local" && screen == "list") refresh()
+            if (state.optString("id") != "local" && screen == "list" && (first || !DirectSync.running.value)) refresh()
+            first = false
             delay(30000)
         }
     }
