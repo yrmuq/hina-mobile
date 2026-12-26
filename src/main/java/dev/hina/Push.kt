@@ -2,6 +2,7 @@ package dev.hina
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -25,6 +26,18 @@ import org.unifiedpush.android.connector.data.PushMessage
 
 object PushManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val firebaseInitLock = Any()
+    @Volatile private var firebaseInitGen: Long = 0L
+
+    fun selectFirebaseAppId(appId: String, devAppId: String, isDevBuild: Boolean): String =
+        devAppId.trim().takeIf { it.isNotEmpty() && isDevBuild } ?: appId.trim()
+
+    fun cacheFcmToken(ctx: Context, token: String) {
+        ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString("fcm_token", token)
+            .apply()
+    }
 
     fun triggerImmediateSync(ctx: Context) {
         val req =
@@ -78,16 +91,24 @@ object PushManager {
                             setStatus(ctx, "not_configured")
                             return@runCatching
                         }
-                        initFirebase(ctx, fb)
-                        FirebaseMessaging.getInstance().token
+                        val (app, initGen) = initFirebase(ctx, fb) ?: run {
+                            setStatus(ctx, "not_configured")
+                            return@runCatching
+                        }
+                        app.get(FirebaseMessaging::class.java).token
                             .addOnSuccessListener { tok ->
+                                if (initGen != firebaseInitGen) return@addOnSuccessListener
+                                cacheFcmToken(ctx, tok)
                                 scope.launch {
                                     runCatching { store.registerPush("fcm", tok) }
                                         .onSuccess { setStatus(ctx, "ok") }
                                         .onFailure { setStatus(ctx, "error") }
                                 }
                             }
-                            .addOnFailureListener { setStatus(ctx, "error") }
+                            .addOnFailureListener {
+                                if (initGen != firebaseInitGen) return@addOnFailureListener
+                                setStatus(ctx, "error")
+                            }
                     }.onFailure { setStatus(ctx, "error") }
                 }
             }
@@ -100,27 +121,49 @@ object PushManager {
         }
     }
 
-    private fun initFirebase(ctx: Context, fb: JSONObject) {
-        val projectId = fb.getString("project")
-        val existing = FirebaseApp.getApps(ctx).firstOrNull()
-        if (existing != null && existing.options.projectId == projectId) return
+    private fun initFirebase(ctx: Context, fb: JSONObject): Pair<FirebaseApp, Long>? {
+        val projectId = fb.optString("project").trim()
+        val isDev = (ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val appId = selectFirebaseAppId(fb.optString("appId"), fb.optString("devAppId"), isDev)
+        val senderId = fb.optString("sender").trim().ifEmpty { fb.optString("messagingSenderId").trim() }
+        val apiKey = fb.optString("apiKey").trim()
+        if (projectId.isEmpty() || appId.isEmpty() || senderId.isEmpty() || apiKey.isEmpty()) {
+            return null
+        }
         val options =
             FirebaseOptions.Builder()
                 .setProjectId(projectId)
-                .setApplicationId(fb.getString("appId"))
-                .setGcmSenderId(fb.getString("sender"))
-                .setApiKey(fb.getString("apiKey"))
+                .setApplicationId(appId)
+                .setGcmSenderId(senderId)
+                .setApiKey(apiKey)
                 .build()
-        if (existing != null) {
-            runCatching { existing.delete() }
+        return synchronized(firebaseInitLock) {
+            val existingDefault = FirebaseApp.getApps(ctx).firstOrNull { it.name == FirebaseApp.DEFAULT_APP_NAME }
+            val sameOptions =
+                existingDefault != null &&
+                    existingDefault.options.projectId == projectId &&
+                    existingDefault.options.applicationId == appId &&
+                    existingDefault.options.apiKey == apiKey &&
+                    existingDefault.options.gcmSenderId == senderId
+            val resolved =
+                when {
+                    existingDefault == null -> FirebaseApp.initializeApp(ctx.applicationContext, options)
+                    sameOptions -> existingDefault
+                    else -> {
+                        firebaseInitGen += 1L
+                        runCatching { existingDefault.delete() }
+                        FirebaseApp.initializeApp(ctx.applicationContext, options)
+                    }
+                }
+            resolved to firebaseInitGen
         }
-        FirebaseApp.initializeApp(ctx, options)
     }
 }
 
 class HinaFirebaseService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         val ctx = applicationContext
+        PushManager.cacheFcmToken(ctx, token)
         val mode = ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE).getString("push_mode", "periodic")
         if (mode == "fcm") {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
