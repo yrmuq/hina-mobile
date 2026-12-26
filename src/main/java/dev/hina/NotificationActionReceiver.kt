@@ -44,7 +44,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        const val ACTION_COMPLETE = "dev.hina.ACTION_COMPLETE_TASK"
+        val ACTION_COMPLETE = "${BuildConfig.APPLICATION_ID}.ACTION_COMPLETE_TASK"
         const val EXTRA_TASK_ID = "task_id"
         const val EXTRA_NOTIF_ID = "notif_id"
     }

@@ -6,7 +6,8 @@ android {
     namespace = "dev.hina"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig {
-        applicationId = "dev.hina"
+        applicationId = "io.github.yrmuq.hina.mobile"
+        manifestPlaceholders["appLabel"] = "Hina"
         minSdk = 26
         targetSdk = 37
         versionCode = 1
@@ -19,6 +20,8 @@ android {
     buildTypes {
         create("dev") {
             initWith(getByName("release"))
+            applicationIdSuffix = ".dev"
+            manifestPlaceholders["appLabel"] = "Hina Dev"
             matchingFallbacks += listOf("release")
         }
     }

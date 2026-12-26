@@ -31,6 +31,15 @@ Hina Mobile is an Android client for the Hina task planner built with Kotlin and
 
 Development APK builds are produced on `dev` via GitHub Actions. See [docs/errors.md](docs/errors.md) for error codes.
 
+Hina and Hina Dev install side by side and keep separate local data. Neither updates the old `dev.hina` app. Keep that app installed until you have synced your tasks and checked them in the new app. Local-only tasks stay in the old installation.
+
+For Firebase Cloud Messaging, register both Android apps in the same Firebase project. Copy each Firebase App ID into the corresponding field of the server's `firebase.json`.
+
+| App | Android package name | Firebase App ID field |
+|---|---|---|
+| Hina | `io.github.yrmuq.hina.mobile` | `app_id` |
+| Hina Dev | `io.github.yrmuq.hina.mobile.dev` | `dev_app_id` |
+
 ---
 
 ## License & Attribution

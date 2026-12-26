@@ -159,8 +159,8 @@ class MainActivity : ComponentActivity() {
 
 private fun applyLauncherIcon(ctx: Context, style: String) {
     val pm = ctx.packageManager
-    val roundName = ComponentName(ctx, "dev.hina.MainActivityRound")
-    val squareName = ComponentName(ctx, "dev.hina.MainActivitySquare")
+    val roundName = ComponentName(ctx, "${ctx.packageName}.MainActivityRound")
+    val squareName = ComponentName(ctx, "${ctx.packageName}.MainActivitySquare")
     val wantRound = style != "square"
     val enableName = if (wantRound) roundName else squareName
     val disableName = if (wantRound) squareName else roundName
