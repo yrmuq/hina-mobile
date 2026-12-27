@@ -21,7 +21,7 @@ android {
         create("dev") {
             initWith(getByName("release"))
             applicationIdSuffix = ".dev"
-            manifestPlaceholders["appLabel"] = "Hina Dev"
+            manifestPlaceholders["appLabel"] = "Hina dev"
             matchingFallbacks += listOf("release")
         }
     }

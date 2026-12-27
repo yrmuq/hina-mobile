@@ -17,4 +17,4 @@ check_package() {
 }
 
 check_package release io.github.yrmuq.hina.mobile Hina
-check_package dev io.github.yrmuq.hina.mobile.dev 'Hina Dev'
+check_package dev io.github.yrmuq.hina.mobile.dev 'Hina dev'

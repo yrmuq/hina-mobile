@@ -10,3 +10,7 @@
 | `HINA-MOB06` | Push transport registration error (FCM, UnifiedPush, or DirectSync) |
 | `HINA-MOB07` | External URL or file/SMB/NFS resource open failure |
 | `HINA-MOB08` | CalDAV discovery, authentication, or task import error |
+| `HINA-MOB09` | CalDAV requires an HTTPS URL without embedded credentials |
+| `HINA-MOB10` | Private calendar import requires a sync with a compatible server |
+| `HINA-MOB11` | The default calendar project or the parent task is outside the private import destinations |
+| `HINA-MOB12` | A local edit or undo conflicts with the latest task state |

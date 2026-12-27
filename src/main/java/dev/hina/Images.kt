@@ -104,7 +104,7 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
             } catch (e: Exception) {
                 message =
                     text(
-                        "Upload failed · JPEG, PNG or WebP up to 8 MiB|Не удалось добавить · JPEG, PNG или WebP до 8 МиБ"
+                        "HINA-MOB04 Upload failed · JPEG, PNG or WebP up to 8 MiB|HINA-MOB04 Не удалось добавить · JPEG, PNG или WebP до 8 МиБ"
                     )
             } finally {
                 busy = false
@@ -150,7 +150,7 @@ fun Images(state: JSONObject, task: JSONObject, change: (JSONArray) -> Unit) {
                             )
                         )
                     }
-                    .onFailure { message = text("Camera unavailable|Камера недоступна") }
+                    .onFailure { message = text("HINA-MOB04 Camera unavailable|HINA-MOB04 Камера недоступна") }
             },
             enabled = !busy,
         ) {

@@ -65,10 +65,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        planSync(this)
         handleShareIntent(intent)
-        if (android.os.Build.VERSION.SDK_INT >= 33)
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 10)
         val prefs = getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
         UiLang.pref = prefs.getString("lang", "auto") ?: "auto"
         val initialSecureEverywhere = prefs.getBoolean("secure_everywhere", false)
@@ -99,6 +96,12 @@ class MainActivity : ComponentActivity() {
                             surface = Color.White,
                         )
             ) {
+                if (!LocalNetworkAccess(startup = true)) return@MaterialTheme
+                LaunchedEffect(Unit) {
+                    planSync(this@MainActivity)
+                    if (android.os.Build.VERSION.SDK_INT >= 33)
+                        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 10)
+                }
                 Planner(
                     sharedText = sharedDraft.value,
                     onConsumeShare = { sharedDraft.value = null },
@@ -477,7 +480,7 @@ private fun Planner(
     var projectsOpen by remember { mutableStateOf(navPrefs.getBoolean("projects_open", true)) }
     var tagsOpen by remember { mutableStateOf(navPrefs.getBoolean("tags_open", false)) }
     var archivedOpen by remember { mutableStateOf(false) }
-    var lastUndo by remember { mutableStateOf<Triple<String, JSONObject, Boolean>?>(null) }
+    var lastUndo by remember { mutableStateOf<TaskUndo?>(null) }
     var shareTargetWarning by remember { mutableStateOf(false) }
     var localCount by remember { mutableStateOf(0) }
     val listState = rememberLazyListState()
@@ -561,7 +564,8 @@ private fun Planner(
                 status = ""
             } catch (e: Exception) {
                 status =
-                    when (e.message?.substringBefore(" · ")) {
+                    if (e.message == "HINA-MOB10") privateImportWarning()
+                    else "HINA-MOB03 " + when (e.message?.substringBefore(" · ")) {
                         "HTTP 401" -> text("Session expired. Sign in again.|Сессия истекла. Войди снова.")
                         "HTTP 403" -> text("Access denied|Нет доступа")
                         "HTTP 409" -> text("Conflict · local draft kept|Конфликт · локальная версия сохранена")
@@ -573,22 +577,40 @@ private fun Planner(
         }
     }
 
-    fun runEdit(closeScreen: Boolean = true, action: suspend () -> JSONObject) {
+    fun runEdit(
+        closeScreen: Boolean = true,
+        onSaved: (JSONObject) -> Unit = {},
+        action: suspend () -> JSONObject,
+    ) {
         scope.launch {
             try {
-                state = withContext(Dispatchers.IO) { action() }
+                val result = withContext(Dispatchers.IO) { action() }
+                if (state.optString("id") != profile) return@launch
+                if (result.optString("id") != profile || !newerProfile(result, state)) state = result
+                onSaved(result)
                 if (closeScreen) screen = "list"
                 status = ""
                 if (state.optString("id") != "local") refresh()
             } catch (e: Exception) {
                 status =
-                    e.message?.takeIf { it.startsWith("HTTP") || it.startsWith("HINA-") }
-                        ?: text("Check input or connection|Проверь данные и подключение")
+                    when (e.message) {
+                        "HINA-MOB10" -> privateImportWarning()
+                        "HINA-MOB11" -> text("HINA-MOB11 No private destination. Check the parent task and sync.|HINA-MOB11 Нет личного проекта для импорта. Проверь родительскую задачу и обнови список.")
+                        "HTTP 409" -> text("HINA-MOB12 Task changed. Check its current details.|HINA-MOB12 Задача изменилась. Проверь её текущее состояние.")
+                        else -> e.message?.takeIf { it.startsWith("HTTP") || it.startsWith("HINA-") }
+                            ?: text("Check input or connection|Проверь данные и подключение")
+                    }
             }
         }
     }
 
-    fun save(b: JSONObject, closeScreen: Boolean = true, original:JSONObject?=null, children:List<JSONObject> = emptyList()) {
+    fun save(
+        b: JSONObject,
+        closeScreen: Boolean = true,
+        original: JSONObject? = null,
+        children: List<JSONObject> = emptyList(),
+        undo: TaskUndo? = null,
+    ) {
         val item = b.shallowCopy()
         val p = item.optString("project")
         val dated = item.optNonNullString("day").isNotBlank()
@@ -597,7 +619,22 @@ private fun Planner(
             if (p == bound("date") && !dated) item.put("project", bound("inbox"))
         }
         val defTime = state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" } ?: "09:00"
-        runEdit(closeScreen) { store.edit(profile, item, original=original, children=children).also { result -> result.rows("tasks").firstOrNull{it.optString("id")==item.optString("id")}?.let { schedule(ctx, profile, it, defTime) } } }
+        val before = taskById[item.optString("id")]
+        runEdit(closeScreen, onSaved = { result ->
+            if (undo != null && lastUndo === undo) lastUndo = null
+            if (undo == null && before != null) {
+                val after = result.getJSONArray("tasks").getJSONObject(0)
+                val old = original ?: before
+                val inverse = undoForEdit(profile, old, item, after)
+                if (inverse != null) lastUndo = inverse
+            }
+        }) {
+            store.edit(profile, item, original = original, children = children, undo = undo).also {
+                val saved = it.getJSONArray("tasks").getJSONObject(0)
+                if (hasReminders(saved) || (before != null && hasReminders(before)))
+                    schedule(ctx, profile, saved, defTime)
+            }
+        }
     }
 
     LaunchedEffect(profile) {
@@ -898,6 +935,7 @@ private fun Planner(
     }
 
     preview?.let { p ->
+        val canImport = privateImportAllowed(state)
         val dups = remember(p, state) { store.countImportDuplicates(state, p) }
         val newTasks = (p.tasks.size - dups).coerceAtLeast(0)
         val totalSubs = p.tasks.count { !it.parentUid.isNullOrEmpty() }
@@ -917,6 +955,9 @@ private fun Planner(
                         fontWeight = FontWeight.Medium,
                         fontSize = 13.sp,
                     )
+                    if (!canImport) Text(privateImportWarning(), color = MaterialTheme.colorScheme.error)
+                    else Text(text("Only you can see this import. Shared projects are excluded.|Импорт доступен только тебе. Общие проекты исключены."))
+                    if (status.startsWith("HINA-MOB11")) Text(status, color = MaterialTheme.colorScheme.error)
                     if (p.source == "caldav") {
                         if (p.lists.isEmpty()) {
                             Text(text("No task lists found|Списки задач не найдены"), fontSize = 13.sp)
@@ -945,9 +986,9 @@ private fun Planner(
             },
             confirmButton = {
                 TextButton(
+                    enabled = canImport,
                     onClick = {
-                        preview = null
-                        runEdit { store.importCalendar(profile, p) }
+                        runEdit(onSaved = { preview = null }) { store.importCalendar(profile, p) }
                     }
                 ) { Text(text("Import|Импортировать")) }
             },
@@ -1088,35 +1129,10 @@ private fun Planner(
             }
             m
         }
-    val viewCounts =
-        remember(tasks, projects, deletedAnc, today) {
-            val inboxId = bound("inbox")
-            val todayStr = today.toString()
-            val tomorrowStr = today.plusDays(1).toString()
-            val visDone = projects.filter { it.optBoolean("shared") || it.optBoolean("showCompleted") }.map { it.optString("id") }.toSet()
-            val m = HashMap<String, Int>()
-            tasks.forEach { t ->
-                if (t.optBoolean("deleted") || t.optString("id") in deletedAnc) {
-                    if(t.optBoolean("deleted")) m["trash"] = (m["trash"] ?: 0) + 1
-                    return@forEach
-                }
-                val pid = t.optString("project")
-                if (t.optBoolean("done")) {
-                    if (!t.optBoolean("daily") && pid in visDone) {
-                        m[pid] = (m[pid] ?: 0) + 1
-                    }
-                    return@forEach
-                }
-                if (pid == inboxId) m["inbox"] = (m["inbox"] ?: 0) + 1
-                val d = t.optNonNullString("day")
-                if (d.isNotEmpty() && d <= todayStr) m["today"] = (m["today"] ?: 0) + 1
-                if (d == tomorrowStr) m["tomorrow"] = (m["tomorrow"] ?: 0) + 1
-                if (d.isNotEmpty() && d > todayStr) m["next"] = (m["next"] ?: 0) + 1
-                if (t.optBoolean("daily")) m["recurring"] = (m["recurring"] ?: 0) + 1
-                if (pid.isNotEmpty()) m[pid] = (m[pid] ?: 0) + 1
-            }
-            m
-        }
+    val inboxId = remember(state) { bound("inbox") }
+    val viewCounts = remember(tasks, projects, deletedAnc, today, inboxId) {
+        countViews(tasks, projects, deletedAnc, today, inboxId)
+    }
 
     val drawerContent: @Composable () -> Unit = {
         ModalDrawerSheet(Modifier.width(304.dp)) {
@@ -1152,7 +1168,7 @@ private fun Planner(
                     }
                 }
                 tabs.forEach { item ->
-                    val cnt = viewCounts[item] ?: 0
+                    val cnt = viewCounts.tabs[item] ?: 0
                     val isSel = screen == "list" && view == item
                     DrawerRow(
                         selected = isSel,
@@ -1263,7 +1279,7 @@ private fun Planner(
                                 .filter { it.optNonNullString("parent") == pid }
                                 .sortedWith(compareBy({ it.optString("sortOrder", "n") }, { it.optString("name") }))
                         val isCollapsed = collapsed[pid] == true
-                        val cnt = viewCounts[pid] ?: 0
+                        val cnt = viewCounts.projects[pid] ?: 0
                         val isSel = screen == "list" && view == pid
                         DrawerRow(
                             selected = isSel,
@@ -1357,7 +1373,7 @@ private fun Planner(
                         if (!isCollapsed) {
                             children.forEachIndexed { cIdx, ch ->
                                 val cid = ch.getString("id")
-                                val ccnt = viewCounts[cid] ?: 0
+                                val ccnt = viewCounts.projects[cid] ?: 0
                                 val chSel = screen == "list" && view == cid
                                 DrawerRow(
                                     selected = chSel,
@@ -1453,7 +1469,7 @@ private fun Planner(
                         if (archivedOpen) {
                             archivedProjects.forEach { ap ->
                                 val aid = ap.getString("id")
-                                val acnt = viewCounts[aid] ?: 0
+                                val acnt = viewCounts.projects[aid] ?: 0
                                 val aSel = screen == "list" && view == aid
                                 DrawerRow(
                                     selected = aSel,
@@ -1818,7 +1834,9 @@ private fun Planner(
                         }
                     }
                 }
-                lastUndo?.let { (undoTitle, prevTask, isOnlineRec) ->
+                lastUndo?.takeIf { it.profile == profile }?.let { undo ->
+                    val prevTask = undo.before
+                    val undoTitle = prevTask.optString("title")
                     Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         shape = RoundedCornerShape(10.dp),
@@ -1828,17 +1846,19 @@ private fun Planner(
                             Text(undoTitle, Modifier.weight(1f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             TextButton(
                                 onClick = {
-                                    lastUndo = null
-                                    if (isOnlineRec) {
-                                        runEdit(false) {
+                                    val clear: (JSONObject) -> Unit = {
+                                        if (lastUndo === undo) lastUndo = null
+                                    }
+                                    if (undo.recurring && online) {
+                                        runEdit(false, onSaved = clear) {
                                             store.sync()
-                                            store.undoTask(prevTask.getString("id"))
+                                            store.undoTask(profile, prevTask.getString("id"))
                                             store.sync()
                                         }
-                                    } else if(profile=="local" && prevTask.optBoolean("daily") && !prevTask.optBoolean("done") && taskById[prevTask.optString("id")]?.optBoolean("done")==true) {
-                                        runEdit(false) {store.undoLocal(profile,prevTask).also {rescheduleAll(ctx)}}
+                                    } else if (undo.recurring) {
+                                        runEdit(false, onSaved = clear) { store.undoLocal(undo).also { rescheduleAll(ctx) } }
                                     } else {
-                                        save(prevTask, closeScreen = false)
+                                        save(prevTask, closeScreen = false, undo = undo)
                                     }
                                 }
                             ) { Text(text("Undo|Отменить")) }
@@ -2178,10 +2198,10 @@ private fun Planner(
                                 screen = "edit"
                             },
                             onToggleChild = { child, done ->
-                                save(child.copyJson().put("done", done), closeScreen = false)
+                                save(child.copyJson().put("done", done), closeScreen = false, original = child)
                             },
                             onDeleteChild = { child ->
-                                save(child.copyJson().put("deleted", true), closeScreen = false)
+                                save(child.copyJson().put("deleted", true), closeScreen = false, original = child)
                             },
                             onCreateChild = { parentTask, title ->
                                 val child =
@@ -2198,20 +2218,13 @@ private fun Planner(
                                 }
                                 parentTask.optJSONObject("recurrence")?.copyJson()?.let { rec ->
                                     rec.remove("completedCount")
+                                    rec.remove("consumedCount")
                                     child.put("recurrence", rec)
                                 }
                                 if(editingExisting) save(child, closeScreen = false) else staged=staged+child
                             },
                             save = {
                                 shareTargetWarning = false
-                                val orig = tasks.firstOrNull { x -> x.optString("id") == it.optString("id") }
-                                if (
-                                    orig != null &&
-                                        (orig.optBoolean("deleted") != it.optBoolean("deleted") ||
-                                            orig.optString("project") != it.optString("project"))
-                                ) {
-                                    lastUndo = Triple(orig.optString("title"), orig.copyJson(), false)
-                                }
                                 save(it, original=if(editingExisting) draft else null, children=staged)
                             },
                         )
@@ -2406,9 +2419,7 @@ private fun Planner(
                                         Checkbox(
                                             meta.done,
                                             { nextDone ->
-                                                val isOnlineRec = nextDone && !meta.done && t.optBoolean("daily") && online
-                                                lastUndo = Triple(meta.title, t.copyJson(), isOnlineRec)
-                                                save(t.copyJson().put("done", nextDone), closeScreen = false)
+                                                save(t.copyJson().put("done", nextDone), closeScreen = false, original = t)
                                             },
                                             enabled = view != "trash" && !(meta.done && t.optBoolean("daily")),
                                             colors = CheckboxDefaults.colors(uncheckedColor = meta.prioColor),
@@ -2635,7 +2646,20 @@ private fun SettingsScreen(
     val prefs = remember { context.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE) }
     val profileId = state.optString("id")
     var pushMode by remember { mutableStateOf(prefs.getString("push_mode", "periodic") ?: "periodic") }
-    val lastSyncAt = prefs.getString("last_sync_at", "").orEmpty()
+    var lastSyncAt by remember { mutableStateOf(prefs.getString("last_sync_at", "").orEmpty()) }
+    var protocolWarning by remember { mutableStateOf(prefs.getBoolean("protocol_warning", false)) }
+    var pushStatus by remember { mutableStateOf(prefs.getString("push_status", "").orEmpty()) }
+    DisposableEffect(prefs) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { settings, key ->
+            when (key) {
+                "last_sync_at" -> lastSyncAt = settings.getString(key, "").orEmpty()
+                "protocol_warning" -> protocolWarning = settings.getBoolean(key, false)
+                "push_status" -> pushStatus = settings.getString(key, "").orEmpty()
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
     var host by remember(profileId) { mutableStateOf(state.optString("host", "https://")) }
     var name by remember(profileId) { mutableStateOf(state.optString("login")) }
     var pw by remember { mutableStateOf("") }
@@ -2671,8 +2695,6 @@ private fun SettingsScreen(
                 allWebhookEvents.forEach { ev -> put(ev, true) }
             }
         }
-    val pushStatus = prefs.getString("push_status", "").orEmpty()
-    val protocolWarning = prefs.getBoolean("protocol_warning", false)
     var defRemTime by remember(profileId, state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime")) {
         mutableStateOf(state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" } ?: "09:00")
     }
@@ -2786,7 +2808,8 @@ private fun SettingsScreen(
             val statusTxt =
                 listOfNotNull(
                     if (lastSyncAt.isNotEmpty()) text("Last sync|Последняя синхронизация") + ": ${lastSyncAt.take(19).replace('T', ' ')} UTC" else null,
-                    if (pushStatus.isNotEmpty()) text("Push status|Статус доставки") + ": $pushStatus" else null,
+                    if (pushStatus == "error") text("HINA-MOB06 Push registration failed|HINA-MOB06 Не удалось включить доставку уведомлений")
+                    else if (pushStatus.isNotEmpty()) text("Push status|Статус доставки") + ": $pushStatus" else null,
                 ).joinToString(" · ")
             if (statusTxt.isNotEmpty()) {
                 Text(statusTxt, fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
@@ -2798,6 +2821,7 @@ private fun SettingsScreen(
         if (online && serverInfo.isNotEmpty()) {
             Text(serverInfo, fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
         }
+        LocalNetworkAccess(startup = false)
         Field("HTTPS", host) { host = it }
         Field("Login|Логин", name) { name = it }
         Field("Password|Пароль", pw, true) { pw = it }
@@ -4260,3 +4284,6 @@ private fun EditTask(
         Spacer(Modifier.height(48.dp))
     }
 }
+
+private fun privateImportWarning() =
+    text("HINA-MOB10 Update the server and sync before importing into your account. Local import is available.|HINA-MOB10 Для импорта в аккаунт обнови сервер и выполни синхронизацию. Локальный импорт доступен.")

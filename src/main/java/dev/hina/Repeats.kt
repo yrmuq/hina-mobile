@@ -264,43 +264,45 @@ fun missedCount(task: JSONObject, today: LocalDate): Long {
     return count
 }
 
-fun nextAfterCompletion(task: JSONObject, today: LocalDate): LocalDate? {
+fun nextAfterCompletion(task: JSONObject, today: LocalDate): LocalDate? =
+    advanceRepeat(task, today.atTime(java.time.LocalTime.MAX))?.first
+
+internal fun advanceRepeat(task: JSONObject, completed: java.time.LocalDateTime): Pair<LocalDate, Long>? {
     val rule = extractRule(task) ?: return null
     val start = runCatching { LocalDate.parse(task.optString("day")) }.getOrNull() ?: return null
     val anchor = task.optInt("anchorDay", start.dayOfMonth).coerceIn(1, 31)
-    val newCompleted = rule.completedCount + 1
-    if (rule.maxCount != null && newCompleted >= rule.maxCount) return null
-    val candidate =
-        if (rule.mode == "after_completion") {
-            stepScheduled(today, today.dayOfMonth, rule) ?: return null
+    val today = completed.toLocalDate()
+    var consumed = maxOf(
+        rule.completedCount.toLong(),
+        task.optJSONObject("recurrence")?.optLong("consumedCount") ?: 0L,
+    )
+    val limit = rule.maxCount?.toLong() ?: Long.MAX_VALUE
+    if (consumed >= limit - 1) return null
+    val candidate = if (rule.mode == "after_completion") {
+        consumed++
+        stepScheduled(today, today.dayOfMonth, rule) ?: return null
+    } else {
+        val time = runCatching { java.time.LocalTime.parse(task.optNonNullString("time")) }.getOrNull()
+        val cutoff = if (today > start && time != null && time > completed.toLocalTime())
+            today.minusDays(1) else maxOf(start, today)
+        if (rule.freq == "daily" || (rule.freq == "weekly" && rule.byWeekday.isEmpty())) {
+            val step = rule.interval * if (rule.freq == "daily") 1L else 7L
+            val slots = ChronoUnit.DAYS.between(start, cutoff) / step + 1
+            consumed += slots
+            start.plusDays(slots * step)
         } else {
-            val cutoff = if (today.isAfter(start)) today else start
-            when {
-                rule.freq == "daily" -> {
-                    val step = rule.interval.coerceAtLeast(1).toLong()
-                    val k = (ChronoUnit.DAYS.between(start, cutoff) / step + 1).coerceAtLeast(1)
-                    start.plusDays(k * step)
-                }
-                rule.freq == "weekly" && rule.byWeekday.isEmpty() -> {
-                    val step = rule.interval.coerceAtLeast(1).toLong() * 7L
-                    val k = (ChronoUnit.DAYS.between(start, cutoff) / step + 1).coerceAtLeast(1)
-                    start.plusDays(k * step)
-                }
-                else -> {
-                    var cur = start
-                    var guard = 0
-                    while (!cur.isAfter(cutoff)) {
-                        guard++
-                        if (guard > 20_000) return null
-                        cur = stepScheduled(cur, anchor, rule) ?: return null
-                    }
-                    cur
-                }
+            var cur = start
+            var guard = 0
+            while (cur <= cutoff) {
+                if (++consumed >= limit || ++guard > 20_000) return null
+                cur = stepScheduled(cur, anchor, rule) ?: return null
             }
+            cur
         }
-    val endLimit = rule.endDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-    if (endLimit != null && candidate.isAfter(endLimit)) return null
-    return candidate
+    }
+    if (consumed >= limit || (rule.endDate != null && candidate > LocalDate.parse(rule.endDate)))
+        return null
+    return candidate to consumed
 }
 
 // Keep legacy helpers for existing unit tests compatibility.

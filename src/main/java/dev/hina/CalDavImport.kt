@@ -283,8 +283,8 @@ internal fun validateDavUrl(raw: String): URI {
     val uri = runCatching { URI(trimmed) }.getOrNull()
         ?: throw IllegalStateException("HINA-MOB08 Invalid CalDAV URL")
     val scheme = uri.scheme?.lowercase()
-    if (scheme !in setOf("https", "http") || uri.host.isNullOrBlank()) {
-        throw IllegalStateException("HINA-MOB08 URL must start with https:// or http://")
+    if (scheme != "https" || uri.host.isNullOrBlank()) {
+        throw IllegalStateException(text("HINA-MOB09 A secure HTTPS address is required|HINA-MOB09 Нужен защищённый адрес HTTPS"))
     }
     if (!uri.userInfo.isNullOrEmpty()) {
         throw IllegalStateException("HINA-MOB08 Do not embed credentials in URL")
@@ -295,9 +295,9 @@ internal fun validateDavUrl(raw: String): URI {
     return uri
 }
 
-private fun sameOrigin(a: URI, b: URI): Boolean {
-    fun portOf(u: URI) = if (u.port != -1) u.port else if (u.scheme.equals("https", true)) 443 else 80
-    return a.scheme.equals(b.scheme, true) && a.host.equals(b.host, true) && portOf(a) == portOf(b)
+internal fun sameOrigin(a: URI, b: URI): Boolean {
+    fun portOf(u: URI) = if (u.port != -1) u.port else 443
+    return a.scheme.equals("https", true) && b.scheme.equals("https", true) && b.userInfo == null && a.host.equals(b.host, true) && portOf(a) == portOf(b)
 }
 
 private fun readLineAscii(inp: InputStream): String? {
@@ -345,12 +345,12 @@ private fun davRequest(
 ): Triple<Int, String, URI> {
     var current = target
     for (hop in 0..MAX_DAV_REDIRECTS) {
-        val isHttps = current.scheme.equals("https", true)
-        val port = if (current.port != -1) current.port else if (isHttps) 443 else 80
+        check(sameOrigin(target, current)) { "HINA-MOB09 HTTPS" }
+        val port = if (current.port != -1) current.port else 443
         val host = current.host ?: throw IllegalStateException("HINA-MOB08 Invalid CalDAV host")
         val pathPart = current.rawPath.orEmpty().ifEmpty { "/" } +
             (current.rawQuery?.let { "?$it" }.orEmpty())
-        val hostHeader = if ((isHttps && port == 443) || (!isHttps && port == 80)) host else "$host:$port"
+        val hostHeader = if (port == 443) host else "$host:$port"
         val bodyBytes = body?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
 
         val rawSocket = Socket()
@@ -358,20 +358,16 @@ private fun davRequest(
             try {
                 rawSocket.connect(InetSocketAddress(host, port), 20_000)
                 rawSocket.soTimeout = 25_000
-                if (isHttps) {
-                    val ssl =
-                        (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(
-                            rawSocket,
-                            host,
-                            port,
-                            true,
-                        ) as SSLSocket
-                    ssl.sslParameters = ssl.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
-                    ssl.startHandshake()
-                    ssl
-                } else {
-                    rawSocket
-                }
+                val ssl =
+                    (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(
+                        rawSocket,
+                        host,
+                        port,
+                        true,
+                    ) as SSLSocket
+                ssl.sslParameters = ssl.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                ssl.startHandshake()
+                ssl
             } catch (e: Throwable) {
                 runCatching { rawSocket.close() }
                 throw e

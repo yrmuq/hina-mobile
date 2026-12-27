@@ -23,7 +23,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 val task = state.rows("tasks").firstOrNull { it.optString("id") == taskId }
                 if (task != null && !task.optBoolean("done") && !task.optBoolean("deleted")) {
                     val updated = task.copyJson().put("done", true)
-                    store.edit(profile, updated)
+                    store.edit(profile, updated, original = task)
                     val defTime =
                         state.optJSONObject("preferences")?.optNonNullString("defaultReminderTime", "09:00")?.ifBlank { "09:00" }
                             ?: "09:00"

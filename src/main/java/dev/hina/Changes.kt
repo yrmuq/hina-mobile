@@ -90,3 +90,111 @@ internal fun isExpiredSession(message: String?) = message?.substringBefore(" · 
 internal fun newerProfile(current: JSONObject, incoming: JSONObject): Boolean =
     incoming.optString("id") == current.optString("id") &&
         incoming.optLong("_revision", 0) > current.optLong("_revision", -1)
+
+internal fun privateImportTargets(state: JSONObject): Map<String, String> {
+    val profile = state.getString("id")
+    return state.rows("projects")
+        .filter {
+            !it.optBoolean("deleted") && it.optNonNullString("parent").isEmpty() &&
+                !it.optBoolean("shared") && (profile == "local" ||
+                (it.opt("shared") == false && it.optString("owner") == profile.substringAfterLast('|')))
+        }
+        .associate { it.getString("name").trim().lowercase() to it.getString("id") }
+}
+
+internal fun privateImportAllowed(state: JSONObject): Boolean =
+    state.optString("id") == "local" || state.optBoolean("supportsPrivateOnly")
+
+internal data class TaskUndo(val profile: String, val before: JSONObject, val after: JSONObject) {
+    val recurring = after.optBoolean("daily") && !before.optBoolean("done") && after.optBoolean("done")
+    fun applyTo(active: String, current: JSONObject): JSONObject {
+        check(active == profile && current.getString("id") == after.getString("id")) { "HTTP 409" }
+        val fields = listOf("done", "deleted", "project", "parent")
+        val edited = current.copyJson()
+        for (field in fields) {
+            fun value(row: JSONObject): Any =
+                if (field == "done" || field == "deleted") row.optBoolean(field)
+                else row.optNonNullString(field)
+            if (value(before) == value(after)) continue
+            check(value(current) == value(after)) { "HTTP 409" }
+            edited.put(field, value(before))
+        }
+        return edited
+    }
+}
+
+internal data class ViewCounts(val tabs: Map<String, Int>, val projects: Map<String, Int>)
+
+internal fun countViews(
+    tasks: List<JSONObject>,
+    projects: List<JSONObject>,
+    deletedAnc: Set<String>,
+    today: java.time.LocalDate,
+    inboxId: String,
+): ViewCounts {
+    val todayStr = today.toString()
+    val tomorrowStr = today.plusDays(1).toString()
+    val visibleDone = projects.filter { it.optBoolean("shared") || it.optBoolean("showCompleted") }
+        .map { it.optString("id") }.toSet()
+    val sections = HashMap<String, Int>()
+    val counts = HashMap<String, Int>()
+    fun count(key: String) { sections[key] = (sections[key] ?: 0) + 1 }
+    for (task in tasks) {
+        if (task.optBoolean("deleted")) {
+            count("trash")
+            continue
+        }
+        if (task.optString("id") in deletedAnc) continue
+        val pid = task.optString("project")
+        val done = task.optBoolean("done")
+        if (pid.isNotEmpty() && (!done || (!task.optBoolean("daily") && pid in visibleDone)))
+            counts[pid] = (counts[pid] ?: 0) + 1
+        if (done) continue
+        if (pid == inboxId) count("inbox")
+        val day = task.optNonNullString("day")
+        if (day.isNotEmpty() && day <= todayStr) count("today")
+        if (day == tomorrowStr) count("tomorrow")
+        if (day > todayStr) count("next")
+        if (task.optBoolean("daily")) count("recurring")
+    }
+    return ViewCounts(sections, counts)
+}
+
+internal fun nextTasksPage(request: JSONObject, first: JSONObject) {
+    val changes = request.getJSONArray("changes")
+    if (changes.length() > 0 && first.optBoolean("supportsAcknowledgedIds")) {
+        val ids = changes.rows().map { it.getJSONObject("body").getString("id") }.distinct()
+        request.put("acknowledgedIds", JSONArray(ids)).put("changes", JSONArray())
+    }
+    request.put("page", request.getInt("page") + 80)
+}
+
+internal fun snapshotForSync(
+    original: JSONObject,
+    profile: String,
+    revision: Long,
+    reload: () -> JSONObject,
+): JSONObject {
+    check(original.getString("id") == profile) { "HTTP 409" }
+    return if (original.optLong("_revision", -1) == revision) original else reload()
+}
+
+internal fun undoForEdit(profile: String, old: JSONObject, edited: JSONObject, saved: JSONObject): TaskUndo? {
+    val before = saved.shallowCopy()
+    var changed = false
+    for (field in listOf("done", "deleted")) {
+        if (old.optBoolean(field) != edited.optBoolean(field)) {
+            before.put(field, old.optBoolean(field))
+            changed = true
+        }
+    }
+    if (old.optString("project") != edited.optString("project")) {
+        before.put("project", old.getString("project"))
+        changed = true
+    }
+    if (!changed) return null
+    if (old.optNonNullString("parent") != edited.optNonNullString("parent") ||
+        old.optBoolean("deleted") != edited.optBoolean("deleted"))
+        before.put("parent", old.optNonNullString("parent"))
+    return TaskUndo(profile, before, saved)
+}
