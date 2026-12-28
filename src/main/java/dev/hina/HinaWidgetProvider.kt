@@ -23,6 +23,16 @@ class HinaWidgetProvider : AppWidgetProvider() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val state = Store(context.applicationContext).load()
+                val prefs = context.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
+                val dark =
+                    when (prefs.getString("theme", "auto")) {
+                        "dark" -> true
+                        "light" -> false
+                        else ->
+                            context.resources.configuration.uiMode and
+                                android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+                                android.content.res.Configuration.UI_MODE_NIGHT_YES
+                    }
                 val today = LocalDate.now().toString()
                 val allTasks = state.rows("tasks")
                 val delAnc = deletedAncestorIds(allTasks)
@@ -34,7 +44,9 @@ class HinaWidgetProvider : AppWidgetProvider() {
                                 !t.optBoolean("done") &&
                                 t.optNonNullString("day").let { it.isNotEmpty() && it <= today }
                         }
-                        .sortedWith(compareBy({ it.optString("day") }, { it.optInt("priority", 4) }))
+                        .sortedWith(
+                            compareBy({ it.optString("day") }, { it.optInt("priority", 4) })
+                        )
                 val summary =
                     if (due.isEmpty()) text("No tasks for today|На сегодня задач нет")
                     else
@@ -51,7 +63,23 @@ class HinaWidgetProvider : AppWidgetProvider() {
                     )
                 for (id in appWidgetIds) {
                     val views = RemoteViews(context.packageName, R.layout.hina_widget)
-                    views.setTextViewText(R.id.widget_title, "Hina · ${text("Today|Сегодня")} (${due.size})")
+                    views.setInt(
+                        R.id.widget_root,
+                        "setBackgroundColor",
+                        if (dark) 0xff202020.toInt() else 0xfffafafa.toInt(),
+                    )
+                    views.setTextColor(
+                        R.id.widget_title,
+                        if (dark) 0xff33d17a.toInt() else 0xff107b43.toInt(),
+                    )
+                    views.setTextColor(
+                        R.id.widget_body,
+                        if (dark) android.graphics.Color.WHITE else 0xff333333.toInt(),
+                    )
+                    views.setTextViewText(
+                        R.id.widget_title,
+                        "${appName()} · ${text("Today|Сегодня")} (${due.size})",
+                    )
                     views.setTextViewText(R.id.widget_body, summary)
                     views.setOnClickPendingIntent(R.id.widget_root, openIntent)
                     appWidgetManager.updateAppWidget(id, views)

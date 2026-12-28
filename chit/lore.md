@@ -15,3 +15,5 @@
 - Calendar imports are private. Ignore shared bindings and require server support for privateOnly on account imports so a concurrent invite cannot expose personal tasks.
 - Restore only the affected task fields on undo to preserve intervening edits. Recurrence limits include skipped slots separately from completions.
 - Ask about local network access only once on Android 17 and later. Public endpoints must remain usable after denial.
+- Keep the same list hierarchy, typeface and theme colors on phones and tablets. Allow more room for touch controls and move task details below the title on narrow screens.
+- Check the entire reschedule selection against current dates, projects and permissions before saving. Undo changes only the date so later edits are preserved.

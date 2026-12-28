@@ -123,7 +123,11 @@ internal data class TaskUndo(val profile: String, val before: JSONObject, val af
     }
 }
 
-internal data class ViewCounts(val tabs: Map<String, Int>, val projects: Map<String, Int>)
+internal data class ViewCounts(
+    val tabs: Map<String, Int>,
+    val projects: Map<String, Int>,
+    val progress: Map<String, Float>,
+)
 
 internal fun countViews(
     tasks: List<JSONObject>,
@@ -138,6 +142,8 @@ internal fun countViews(
         .map { it.optString("id") }.toSet()
     val sections = HashMap<String, Int>()
     val counts = HashMap<String, Int>()
+    val totals = HashMap<String, Int>()
+    val completed = HashMap<String, Int>()
     fun count(key: String) { sections[key] = (sections[key] ?: 0) + 1 }
     for (task in tasks) {
         if (task.optBoolean("deleted")) {
@@ -149,7 +155,13 @@ internal fun countViews(
         val done = task.optBoolean("done")
         if (pid.isNotEmpty() && (!done || (!task.optBoolean("daily") && pid in visibleDone)))
             counts[pid] = (counts[pid] ?: 0) + 1
-        if (done) continue
+        totals[pid] = (totals[pid] ?: 0) + 1
+        if (done) {
+            count("completed")
+            completed[pid] = (completed[pid] ?: 0) + 1
+            continue
+        }
+        count("all")
         if (pid == inboxId) count("inbox")
         val day = task.optNonNullString("day")
         if (day.isNotEmpty() && day <= todayStr) count("today")
@@ -157,7 +169,11 @@ internal fun countViews(
         if (day > todayStr) count("next")
         if (task.optBoolean("daily")) count("recurring")
     }
-    return ViewCounts(sections, counts)
+    return ViewCounts(
+        sections,
+        counts,
+        completed.mapValues { (id, n) -> n.toFloat() / totals.getValue(id) },
+    )
 }
 
 internal fun nextTasksPage(request: JSONObject, first: JSONObject) {

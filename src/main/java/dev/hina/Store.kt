@@ -996,6 +996,16 @@ class Store(private val ctx: Context) {
             }
         }
 
+    internal suspend fun reschedule(plan: Reschedule, undo: Boolean) =
+        serial.withLock {
+            val state = current()
+            val start = state.getJSONArray("pending").length()
+            val changed = applyDates(state, plan, undo)
+            saveRows(plan.profile, state, changed, start, false)
+            HinaWidgetProvider.refreshAll(ctx)
+            state
+        }
+
     suspend fun reorder(profile: String, ids: List<String>) =
         serial.withLock {
             val s = current()
