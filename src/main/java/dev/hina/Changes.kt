@@ -214,3 +214,96 @@ internal fun undoForEdit(profile: String, old: JSONObject, edited: JSONObject, s
         before.put("parent", old.optNonNullString("parent"))
     return TaskUndo(profile, before, saved)
 }
+
+// A hidden or read-only parent also rules out its descendants.
+internal fun writableProjects(state: JSONObject): Set<String> {
+    val login = state.optNonNullString("login")
+    val projects = state.rows("projects")
+    val children = projects.groupBy { it.optNonNullString("parent") }
+    val writable = projects.mapTo(hashSetOf()) { it.getString("id") }
+    val denied = ArrayDeque<String>()
+    for (p in projects) {
+        if (
+            p.optNonNullString("parent").let { it.isNotBlank() && it !in writable } ||
+                p.optBoolean("hidden") ||
+                p.optBoolean("archived") ||
+                p.optBoolean("deleted") ||
+                p.optString("role") == "viewer" ||
+                login.isNotEmpty() &&
+                    p.rows("members").any {
+                        it.optString("login") == login && it.optString("role") == "viewer"
+                    }
+        )
+            denied.addLast(p.getString("id"))
+    }
+    while (denied.isNotEmpty()) {
+        val project = denied.removeLast()
+        if (writable.remove(project))
+            children[project]?.forEach { denied.addLast(it.getString("id")) }
+    }
+    return writable
+}
+
+internal fun taskBinding(state: JSONObject, name: String, writable: Set<String>): String {
+    val key = if (name == "inbox") "inboxProject" else "dateProject"
+    val selected = state.optJSONObject("preferences")?.optNonNullString(key).orEmpty()
+    if (selected.isNotEmpty() && selected in writable) return selected
+    val profile = state.optNonNullString("id")
+    return state.rows("projects").firstOrNull {
+        it.optString("name") == name && it.optString("id") in writable &&
+            it.optNonNullString("parent").isEmpty() && !it.optBoolean("shared") &&
+            it.rows("members").isEmpty() &&
+            (profile == "local" || it.optString("owner") == profile.substringAfterLast('|'))
+    }?.optString("id").orEmpty()
+}
+
+internal fun notificationCompletion(
+    state: JSONObject,
+    profile: String,
+    task: JSONObject?,
+): JSONObject? {
+    if (task == null || profile.isBlank() || state.optString("id") != profile ||
+        task.optBoolean("done") || task.optBoolean("deleted") || task.optBoolean("hidden") ||
+        task.optString("project") !in writableProjects(state) ||
+        task.getString("id") in deletedAncestorIds(state.rows("tasks"))
+    ) return null
+    return task.shallowCopy().put("done", true)
+}
+
+// A late widget reload must never put the previous account's tasks back after sign-out.
+internal class WidgetUpdates {
+    private var generation = 0L
+
+    @Synchronized fun begin(): Long = ++generation
+
+    @Synchronized fun publish(ticket: Long, update: () -> Unit) {
+        if (ticket == generation) update()
+    }
+
+    @Synchronized fun clear(clearView: () -> Unit) {
+        generation++
+        clearView()
+    }
+}
+
+// A move changes sibling positions together. Validate the original order before writing any row.
+internal fun saveLocalOrder(
+    state: JSONObject,
+    ordered: List<JSONObject>,
+    persist: (JSONObject) -> Unit,
+) {
+    check(state.optString("id") == "local") { "HTTP 409" }
+    val current = state.rows("projects").associateBy { it.getString("id") }
+    val updates = ordered.mapIndexedNotNull { index, old ->
+        val row = current[old.getString("id")]
+        check(row != null && !row.optBoolean("deleted") && !row.optBoolean("archived") &&
+            row.optNonNullString("parent") == old.optNonNullString("parent") &&
+            row.optNonNullString("sortOrder") == old.optNonNullString("sortOrder")
+        ) { "HTTP 409" }
+        val position = index.toString().padStart(6, '0')
+        if (row.optString("sortOrder") != position) row to position else null
+    }
+    if (updates.isEmpty()) return
+    updates.forEach { (row, position) -> row.put("sortOrder", position) }
+    persist(state)
+}

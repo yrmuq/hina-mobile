@@ -42,29 +42,7 @@ internal data class Reschedule(val profile: String, val dates: Map<String, DateC
 
 // Match the calendar date shown on Android. Leave the time, time zone and repeat rule intact.
 private fun editableTasks(state: JSONObject, tasks: List<JSONObject>): Sequence<JSONObject> {
-    val login = state.optNonNullString("login")
-    val projects = state.rows("projects")
-    val children = projects.groupBy { it.optNonNullString("parent") }
-    val writable = projects.mapTo(hashSetOf()) { it.getString("id") }
-    val denied = ArrayDeque<String>()
-    for (p in projects) {
-        if (
-            p.optBoolean("hidden") ||
-                p.optBoolean("archived") ||
-                p.optBoolean("deleted") ||
-                p.optString("role") == "viewer" ||
-                login.isNotEmpty() &&
-                    p.rows("members").any {
-                        it.optString("login") == login && it.optString("role") == "viewer"
-                    }
-        )
-            denied.addLast(p.getString("id"))
-    }
-    while (denied.isNotEmpty()) {
-        val project = denied.removeLast()
-        if (writable.remove(project))
-            children[project]?.forEach { denied.addLast(it.getString("id")) }
-    }
+    val writable = writableProjects(state)
     val hidden = deletedAncestorIds(tasks)
     return tasks.asSequence().filter { t ->
         t.optString("project") in writable &&

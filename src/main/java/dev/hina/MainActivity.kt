@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModelProvider
 import java.time.*
 import java.util.Locale
 import kotlinx.coroutines.*
@@ -59,12 +60,12 @@ object UiLang {
 }
 
 class MainActivity : ComponentActivity() {
-    private val sharedDraft = mutableStateOf<Pair<String, String>?>(null)
+    private val editors by lazy { ViewModelProvider(this)[TaskEditorMemory::class.java] }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleShareIntent(intent)
+        if (savedInstanceState == null) handleShareIntent(intent)
         val prefs = getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
         UiLang.pref = prefs.getString("lang", "auto") ?: "auto"
         val initialSecureEverywhere = prefs.getBoolean("secure_everywhere", false)
@@ -105,8 +106,7 @@ class MainActivity : ComponentActivity() {
                         )
                 }
                 Planner(
-                    sharedText = sharedDraft.value,
-                    onConsumeShare = { sharedDraft.value = null },
+                    editors = editors,
                     themePref = themePref,
                     onThemeChange = {
                         themePref = it
@@ -158,7 +158,7 @@ class MainActivity : ComponentActivity() {
             val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty().trim()
             val body = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
             if (subject.isNotEmpty() || body.isNotEmpty()) {
-                sharedDraft.value = subject to body
+                editors.sharedText = subject to body
             }
         }
     }
@@ -389,8 +389,7 @@ private fun Strip(content: @Composable RowScope.() -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Planner(
-    sharedText: Pair<String, String>?,
-    onConsumeShare: () -> Unit,
+    editors: TaskEditorMemory,
     themePref: String,
     onThemeChange: (String) -> Unit,
     langPref: String,
@@ -411,6 +410,8 @@ private fun Planner(
     val density = LocalDensity.current
     val colors = MaterialTheme.colorScheme
     var state by remember { mutableStateOf(JSONObject()) }
+    val profile = state.optString("id")
+    val editor = editors.current(profile)
     var screen by remember { mutableStateOf("list") }
     var view by remember { mutableStateOf("today") }
     var query by remember { mutableStateOf("") }
@@ -440,15 +441,25 @@ private fun Planner(
     var lastBatch by remember { mutableStateOf<Reschedule?>(null) }
     var showDate by remember(view) { mutableStateOf(false) }
     var planned by remember(view) { mutableStateOf<Reschedule?>(null) }
-    var shareTargetWarning by remember { mutableStateOf(false) }
     var localCount by remember { mutableStateOf(0) }
     val listState = rememberLazyListState()
     val scrolled by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 } }
     LaunchedEffect(view, query) { listState.scrollToItem(0) }
+    fun openTask(
+        task: JSONObject,
+        existing: Boolean,
+        shareWarning: Boolean = false,
+        keepPrevious: Boolean = false,
+    ) {
+        editors.open(profile, task, existing, EditorOrigin(view, query, searchOpen), shareWarning, keepPrevious)
+        screen = "edit"
+    }
+
     fun goBack() {
         when {
             screen == "settings" && settingsPage.isNotEmpty() -> settingsPage = ""
             screen != "list" -> {
+                if (screen == "edit") editors.close(editor)
                 screen = "list"
                 status = ""
             }
@@ -463,7 +474,6 @@ private fun Planner(
     val screenProtected =
         secureEverywhere || screen == "settings" || (infoBanner.isNotEmpty() && infoBannerSensitive)
     LaunchedEffect(screenProtected) { onScreenPrivacyChange(screenProtected) }
-    val profile = state.optString("id")
     var rescheduling by remember(profile) { mutableStateOf(false) }
     val accessibility = androidx.compose.ui.platform.LocalAccessibilityManager.current
     LaunchedEffect(lastUndo, lastBatch) {
@@ -479,9 +489,6 @@ private fun Planner(
             lastBatch = null
         }
     }
-    val linkedDrafts = remember(profile) { mutableMapOf<String, LinkedDraft>() }
-    var editingExisting by remember(profile) { mutableStateOf(false) }
-    var staged by remember(profile, draft) { mutableStateOf(emptyList<JSONObject>()) }
     var refreshAgain by remember { mutableStateOf(false) }
     val online = profile.isNotEmpty() && profile != "local"
     val projects = remember(state) { state.rows("projects") }
@@ -525,17 +532,9 @@ private fun Planner(
             m
         }
 
-    fun resolveBinding(name: String): String {
-        val prefKey = if (name == "inbox") "inboxProject" else "dateProject"
-        val boundPref = state.optJSONObject("preferences")?.optNonNullString(prefKey).orEmpty()
-        if (boundPref.isNotEmpty() && boundPref in projectById) {
-            return boundPref
-        }
-        return projects.firstOrNull { it.optString("name") == name }?.optString("id").orEmpty()
-    }
-
-    val inboxId = remember(state) { resolveBinding("inbox") }
-    val dateId = remember(state) { resolveBinding("date") }
+    val writable = remember(state) { writableProjects(state) }
+    val inboxId = remember(state) { taskBinding(state, "inbox", writable) }
+    val dateId = remember(state) { taskBinding(state, "date", writable) }
     fun bound(name: String) = if (name == "inbox") inboxId else dateId
     fun isHidden(p: JSONObject): Boolean {
         val id = p.optString("id")
@@ -598,7 +597,10 @@ private fun Planner(
                 if (result.optString("id") != profile || !newerProfile(result, state))
                     state = result
                 onSaved(result)
-                if (closeScreen) screen = "list"
+                if (closeScreen && editor === editors.current(profile)) {
+                    editors.close(editor)
+                    screen = "list"
+                }
                 status = ""
                 if (state.optString("id") != "local") refresh()
             } catch (e: Exception) {
@@ -631,7 +633,7 @@ private fun Planner(
         val item = b.shallowCopy()
         val p = item.optString("project")
         val dated = item.optNonNullString("day").isNotBlank()
-        if (item.optNonNullString("parent").isEmpty()) {
+        if (item.optNonNullString("parent").isEmpty() && inboxId.isNotEmpty() && dateId.isNotEmpty()) {
             if (p == bound("inbox") && dated) item.put("project", bound("date"))
             if (p == bound("date") && !dated) item.put("project", bound("inbox"))
         }
@@ -665,6 +667,15 @@ private fun Planner(
     }
 
     LaunchedEffect(profile) {
+        if (profile.isNotEmpty()) {
+            val restored = editors.attach(profile)
+            if (restored != null) {
+                view = restored.origin.view
+                query = restored.origin.query
+                searchOpen = restored.origin.searchOpen
+                screen = "edit"
+            } else if (screen == "edit") screen = "list"
+        }
         lastUndo = null
         lastBatch = null
         planned = null
@@ -674,15 +685,20 @@ private fun Planner(
                 withContext(Dispatchers.IO) {
                     runCatching { store.localTaskCount() }.getOrDefault(0)
                 }
-            Store.synchronizedProfiles.collect { updated ->
-                if (newerProfile(state, updated)) state = updated
-            }
+        }
+    }
+
+    val initialProfiles = remember { InitialProfiles() }
+    LaunchedEffect(Unit) {
+        Store.synchronizedProfiles.collect { updated ->
+            state = initialProfiles.receive(state, updated)
         }
     }
 
     LaunchedEffect(Unit) {
         try {
-            state = withContext(Dispatchers.IO) { store.load() }
+            val loaded = withContext(Dispatchers.IO) { store.load() }
+            state = initialProfiles.loaded(state, loaded)
         } catch (e: Exception) {
             status =
                 e.message?.takeIf { it.startsWith("HINA-") }
@@ -704,15 +720,15 @@ private fun Planner(
     }
 
     // Handle Android Share menu (ACTION_SEND)
-    LaunchedEffect(sharedText, profile) {
+    val sharedText = editors.sharedText
+    LaunchedEffect(sharedText, profile, inboxId) {
         if (sharedText != null && profile.isNotEmpty() && bound("inbox").isNotEmpty()) {
             val (subject, body) = sharedText
             val isUrl = body.startsWith("http://") || body.startsWith("https://")
             val targetId = bound("inbox")
-            shareTargetWarning =
+            val shareTargetWarning =
                 projects.any { it.optString("id") == targetId && it.optBoolean("shared") }
-            editingExisting = false
-            draft =
+            val task =
                 JSONObject()
                     .put("id", uuid())
                     .put("title", if (subject.isNotEmpty()) subject else body.take(120))
@@ -723,8 +739,8 @@ private fun Planner(
                     )
                     .put("project", targetId)
                     .put("priority", 4)
-            screen = "edit"
-            onConsumeShare()
+            openTask(task, existing = false, shareWarning = shareTargetWarning)
+            editors.sharedText = null
         }
     }
 
@@ -1291,13 +1307,14 @@ private fun Planner(
     val visibleProjects =
         remember(state) { projects.filterNot { isHidden(it) || it.optBoolean("deleted") } }
     fun navigate(target: String) {
+        if (screen == "edit") editors.close(editor)
         query = ""
         searchOpen = target == "search"
         screen =
             when (target) {
                 "settings" -> "settings"
                 "project" -> {
-                    draft = JSONObject().put("icon", "📂").put("color", "")
+                    draft = newProjectDraft()
                     "project"
                 }
                 else -> {
@@ -1337,6 +1354,7 @@ private fun Planner(
                     reordered.add(from + delta, reordered.removeAt(from))
                     val base = state
                     runEdit(false) {
+                        if (profile == "local") return@runEdit store.reorderLocalProjects(reordered)
                         var out = base
                         reordered.forEachIndexed { index, row ->
                             val order = String.format(Locale.ROOT, "%06d", index)
@@ -1364,7 +1382,7 @@ private fun Planner(
             "project" -> text("New project|Новый проект")
             "edit_project" -> text("Edit project|Изменить проект")
             "share" -> text("Share|Поделиться")
-            "edit" -> if (editingExisting) text("Task|Задача") else text("New task|Новая задача")
+            "edit" -> if (editor?.existing == true) text("Task|Задача") else text("New task|Новая задача")
             else -> listTitle
         }
 
@@ -1447,9 +1465,11 @@ private fun Planner(
                     }
             },
             floatingActionButton = {
+                val destination = current?.getString("id")
+                    ?: if (view == "today" || view == "tomorrow" || view == "next") dateId else inboxId
                 if (
                     screen == "list" &&
-                        bound("inbox").isNotEmpty() &&
+                        destination in writable &&
                         !searchOpen &&
                         !reordering &&
                         view !in listOf("tags", "trash")
@@ -1463,21 +1483,16 @@ private fun Planner(
                                     "next" -> today.plusDays(1).toString()
                                     else -> ""
                                 }
-                            editingExisting = false
-                            draft =
+                            val task =
                                 JSONObject()
                                     .put("id", uuid())
                                     .put("day", d)
                                     .put("priority", 4)
-                                    .put(
-                                        "project",
-                                        current?.getString("id")
-                                            ?: bound(if (d == "") "inbox" else "date"),
-                                    )
+                                    .put("project", destination)
                             if (view.startsWith("tag:")) {
-                                draft.put("tags", view.removePrefix("tag:"))
+                                task.put("tags", view.removePrefix("tag:"))
                             }
-                            screen = "edit"
+                            openTask(task, existing = false)
                         },
                         containerColor = colors.primaryContainer,
                         contentColor = colors.onPrimaryContainer,
@@ -1704,8 +1719,7 @@ private fun Planner(
                                             text = { Text(text("+ Subproject|+ Подпроект")) },
                                             onClick = {
                                                 projectMenuOpen = false
-                                                draft =
-                                                    JSONObject().put("icon", "📂").put("color", "")
+                                                draft = newProjectDraft(current.getString("id"))
                                                 screen = "project"
                                             },
                                         )
@@ -1919,7 +1933,7 @@ private fun Planner(
                         ProjectForm(
                             initial = draft,
                             isEdit = screen == "edit_project",
-                            parentId = if (screen == "project") current?.optString("id") else null,
+                            parentId = draft.optNonNullString("parent").ifBlank { null },
                             onSave = { name, icon, color, description ->
                                 if (screen == "edit_project") {
                                     val pid = draft.getString("id")
@@ -1935,13 +1949,12 @@ private fun Planner(
                                     }
                                 } else {
                                     val p =
-                                        JSONObject()
+                                        draft.shallowCopy()
                                             .put("id", uuid())
                                             .put("name", name)
                                             .put("icon", icon)
                                             .put("color", color)
                                             .put("description", description)
-                                    if (current != null) p.put("parent", view)
                                     runEdit { store.edit(profile, p, true) }
                                 }
                             },
@@ -2115,18 +2128,14 @@ private fun Planner(
                             }
                         }
                     }
-                    "edit" ->
+                    "edit" -> if (editor != null)
                         EditTask(
                             state = state,
-                            t = draft,
+                            editor = editor,
                             projects = projects.filterNot { it.optBoolean("deleted") },
                             allTasks = tasks,
                             taskById = taskById,
                             childrenByParent = liveChildrenByParent,
-                            staged = staged,
-                            linkedDrafts = linkedDrafts,
-                            removeStaged = { staged = staged - it },
-                            shareWarning = shareTargetWarning,
                             onOpenUri = { uri ->
                                 val resolved = resolveMappedFileUri(uri, actCtx)
                                 runCatching {
@@ -2140,11 +2149,8 @@ private fun Planner(
                                                 text("Cannot open link|Не удалось открыть ссылку")
                                     }
                             },
-                            onOpenTask = { target ->
-                                shareTargetWarning = false
-                                editingExisting = true
-                                draft = linkedDrafts[target.optString("id")]?.base ?: target
-                                screen = "edit"
+                            onOpenTask = { target, keep ->
+                                openTask(target, existing = true, keepPrevious = keep)
                             },
                             onToggleChild = { child, done ->
                                 save(
@@ -2189,15 +2195,14 @@ private fun Planner(
                                     rec.remove("consumedCount")
                                     child.put("recurrence", rec)
                                 }
-                                if (editingExisting) save(child, closeScreen = false)
-                                else staged = staged + child
+                                if (editor.existing) save(child, closeScreen = false)
+                                else editor.staged = editor.staged + child
                             },
                             save = {
-                                shareTargetWarning = false
                                 save(
                                     it,
-                                    original = if (editingExisting) draft else null,
-                                    children = staged,
+                                    original = if (editor.existing) editor.base else null,
+                                    children = editor.staged,
                                 )
                             },
                         )
@@ -2538,12 +2543,7 @@ private fun Planner(
                                             original = t,
                                         )
                                     },
-                                    open = {
-                                        editingExisting = true
-                                        shareTargetWarning = false
-                                        draft = linkedDrafts[tidStr]?.base ?: t
-                                        screen = "edit"
-                                    },
+                                    open = { openTask(t, existing = true) },
                                     reorder = canMove,
                                 ) {
                                     if (canMove) {
@@ -3590,14 +3590,14 @@ private fun SettingsScreen(
                 text("Project bindings & defaults|Привязки разделов и время"),
                 fontWeight = FontWeight.Bold,
             )
-            val curPrefs = state.optJSONObject("preferences") ?: JSONObject()
-            val curInbox = curPrefs.optNonNullString("inboxProject")
-            val curDate = curPrefs.optNonNullString("dateProject")
+            val writable = remember(state) { writableProjects(state) }
+            val curInbox = remember(state) { taskBinding(state, "inbox", writable) }
+            val curDate = remember(state) { taskBinding(state, "date", writable) }
             Strip {
                 Text(label("inbox") + " →", fontSize = 12.sp)
                 state
                     .rows("projects")
-                    .filterNot { it.optBoolean("deleted") }
+                    .filter { it.optString("id") in writable }
                     .forEach { p ->
                         val pid = p.getString("id")
                         FilterChip(
@@ -3623,7 +3623,7 @@ private fun SettingsScreen(
                 Text(label("date") + " →", fontSize = 12.sp)
                 state
                     .rows("projects")
-                    .filterNot { it.optBoolean("deleted") }
+                    .filter { it.optString("id") in writable }
                     .forEach { p ->
                         val pid = p.getString("id")
                         FilterChip(
@@ -3748,89 +3748,36 @@ private fun SettingsScreen(
     }
 }
 
-private data class LinkedDraft(
-    val base: JSONObject,
-    val body: JSONObject,
-    val comment: String,
-    val rule: List<String>,
-    val child: String,
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EditTask(
-    linkedDrafts: MutableMap<String, LinkedDraft>,
+    editor: TaskDraft,
     state: JSONObject,
-    t: JSONObject,
     projects: List<JSONObject>,
     allTasks: List<JSONObject>,
     taskById: Map<String, JSONObject>,
     childrenByParent: Map<String, List<JSONObject>>,
-    shareWarning: Boolean,
     onOpenUri: (String) -> Unit,
-    onOpenTask: (JSONObject) -> Unit,
+    onOpenTask: (JSONObject, Boolean) -> Unit,
     onToggleChild: (JSONObject, Boolean) -> Unit,
     onDeleteChild: (JSONObject) -> Unit,
-    staged: List<JSONObject>,
-    removeStaged: (JSONObject) -> Unit,
     onCreateChild: (JSONObject, String) -> Unit,
     save: (JSONObject) -> Unit,
 ) {
+    val t = editor.base
     val taskKey = state.optString("id") + "|" + t.optString("id")
-    val cached = remember(taskKey) { linkedDrafts.remove(t.getString("id")) }
-    var b by remember(taskKey) { mutableStateOf(cached?.body ?: t.shallowCopy()) }
+    var b by editor.body
     var mdPreview by remember(taskKey) { mutableStateOf(false) }
-    var newComment by remember(taskKey) { mutableStateOf(cached?.comment.orEmpty()) }
-    var child by remember(taskKey) { mutableStateOf(cached?.child.orEmpty()) }
+    var newComment by editor.comment
+    var child by editor.child
+    var recInterval by editor.interval
+    var recEnd by editor.end
+    var recMax by editor.max
+    var recMonthlyDays by editor.monthlyDays
+    var recMonthlyWds by editor.monthlyWeekdays
     fun set(k: String, v: Any) {
         b = b.shallowCopy().put(k, v)
     }
-
-    val rec = b.optJSONObject("recurrence")
-    var recInterval by
-        remember(taskKey) {
-            mutableStateOf(cached?.rule?.get(0) ?: (rec?.optInt("interval", 1) ?: 1).toString())
-        }
-    var recEnd by
-        remember(taskKey) {
-            mutableStateOf(cached?.rule?.get(1) ?: rec?.optNonNullString("endDate").orEmpty())
-        }
-    var recMax by
-        remember(taskKey) {
-            mutableStateOf(
-                cached?.rule?.get(2)
-                    ?: if (rec != null && rec.has("maxCount") && !rec.isNull("maxCount"))
-                        rec.optInt("maxCount").toString()
-                    else ""
-            )
-        }
-    var recMonthlyDays by
-        remember(taskKey) {
-            mutableStateOf(
-                cached?.rule?.get(3)
-                    ?: rec?.optJSONArray("monthlyDays")
-                        ?.let { arr ->
-                            (0 until arr.length()).joinToString(",") { arr.getInt(it).toString() }
-                        }
-                        .orEmpty()
-            )
-        }
-    var recMonthlyWds by
-        remember(taskKey) {
-            mutableStateOf(
-                cached?.rule?.get(4)
-                    ?: rec?.optJSONArray("monthlyWeekdays")
-                        ?.let { arr ->
-                            (0 until arr.length())
-                                .mapNotNull { i ->
-                                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                                    "${o.optInt("nth")}${o.optString("weekday")}"
-                                }
-                                .joinToString(",")
-                        }
-                        .orEmpty()
-            )
-        }
 
     val activeFreq =
         if (b.optBoolean("daily"))
@@ -3871,8 +3818,7 @@ private fun EditTask(
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
     val titleFocus = remember(taskKey) { FocusRequester() }
-    var section by
-        remember(taskKey) { mutableStateOf(if (newComment.isNotBlank()) "extras" else "") }
+    var section by editor.section
     val scroll = key(taskKey) { rememberScrollState() }
     var calendar by remember(taskKey) { mutableStateOf(false) }
     val projectName =
@@ -3893,7 +3839,7 @@ private fun EditTask(
                 .padding(top = 6.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (shareWarning) {
+            if (editor.shareWarning) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     shape = RoundedCornerShape(10.dp),
@@ -4487,22 +4433,8 @@ private fun EditTask(
                 }
             }
             var navigate by remember(taskKey) { mutableStateOf<JSONObject?>(null) }
-            val initialRule =
-                remember(taskKey) {
-                    listOf(recInterval, recEnd, recMax, recMonthlyDays, recMonthlyWds)
-                }
             fun follow(target: JSONObject) {
-                if (
-                    cached != null ||
-                        child.isNotBlank() ||
-                        b.toString() != t.toString() ||
-                        newComment.isNotBlank() ||
-                        staged.isNotEmpty() ||
-                        initialRule !=
-                            listOf(recInterval, recEnd, recMax, recMonthlyDays, recMonthlyWds)
-                )
-                    navigate = target
-                else onOpenTask(target)
+                if (editor.changed()) navigate = target else onOpenTask(target, false)
             }
             navigate?.let { target ->
                 AlertDialog(
@@ -4516,24 +4448,10 @@ private fun EditTask(
                     },
                     confirmButton = {
                         TextButton(
-                            enabled = staged.isEmpty() && t.getString("id") in taskById,
+                            enabled = editor.staged.isEmpty() && t.getString("id") in taskById,
                             onClick = {
-                                linkedDrafts[t.getString("id")] =
-                                    LinkedDraft(
-                                        t,
-                                        b,
-                                        newComment,
-                                        listOf(
-                                            recInterval,
-                                            recEnd,
-                                            recMax,
-                                            recMonthlyDays,
-                                            recMonthlyWds,
-                                        ),
-                                        child,
-                                    )
                                 navigate = null
-                                onOpenTask(target)
+                                onOpenTask(target, true)
                             },
                         ) {
                             Text(text("Keep and open|Оставить и открыть"))
@@ -4633,8 +4551,8 @@ private fun EditTask(
                     )
                 }
 
-            staged.forEach { pending ->
-                TextButton(onClick = { removeStaged(pending) }) {
+            editor.staged.forEach { pending ->
+                TextButton(onClick = { editor.staged = editor.staged - pending }) {
                     Text("× " + pending.optString("title"))
                 }
             }

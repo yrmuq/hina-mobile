@@ -20,6 +20,7 @@ class HinaWidgetProvider : AppWidgetProvider() {
         appWidgetIds: IntArray,
     ) {
         val pending = goAsync()
+        val ticket = updates.begin()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val state = Store(context.applicationContext).load()
@@ -61,7 +62,7 @@ class HinaWidgetProvider : AppWidgetProvider() {
                         Intent(context, MainActivity::class.java),
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                     )
-                for (id in appWidgetIds) {
+                updates.publish(ticket) {
                     val views = RemoteViews(context.packageName, R.layout.hina_widget)
                     views.setInt(
                         R.id.widget_root,
@@ -82,7 +83,7 @@ class HinaWidgetProvider : AppWidgetProvider() {
                     )
                     views.setTextViewText(R.id.widget_body, summary)
                     views.setOnClickPendingIntent(R.id.widget_root, openIntent)
-                    appWidgetManager.updateAppWidget(id, views)
+                    appWidgetManager.updateAppWidget(appWidgetIds, views)
                 }
             } finally {
                 pending.finish()
@@ -91,10 +92,18 @@ class HinaWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
-        fun refreshAll(context: Context) {
+        private val updates = WidgetUpdates()
+
+        fun refreshAll(context: Context, clear: Boolean = false) {
             val mgr = AppWidgetManager.getInstance(context)
             val ids = mgr.getAppWidgetIds(ComponentName(context, HinaWidgetProvider::class.java))
             if (ids.isNotEmpty()) {
+                if (clear) updates.clear {
+                    val empty = RemoteViews(context.packageName, R.layout.hina_widget)
+                    empty.setTextViewText(R.id.widget_title, appName())
+                    empty.setTextViewText(R.id.widget_body, "")
+                    mgr.updateAppWidget(ids, empty)
+                }
                 val intent =
                     Intent(context, HinaWidgetProvider::class.java).apply {
                         action = AppWidgetManager.ACTION_APPWIDGET_UPDATE

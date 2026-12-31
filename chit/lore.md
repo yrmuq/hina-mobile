@@ -17,3 +17,6 @@
 - Ask about local network access only once on Android 17 and later. Public endpoints must remain usable after denial.
 - Keep the same list hierarchy, typeface and theme colors on phones and tablets. Allow more room for touch controls and move task details below the title on narrow screens.
 - Check the entire reschedule selection against current dates, projects and permissions before saving. Undo changes only the date so later edits are preserved.
+- Keep unsaved task drafts in memory for the active profile only. Never write drafts into the Android saved state bundle.
+- Clear widget text and task notifications when switching profiles. Apply notification actions only to the same active profile.
+- Use only active, writable projects for new tasks. If a binding stops working, fall back only to a private default.

@@ -350,11 +350,18 @@ class Store(private val ctx: Context) {
             db.endTransaction()
         }
         if (value.has("tasks")) value.put("_revision", revision.incrementAndGet())
-        if (id == "active")
+        if (id == "active") {
             ctx.getSharedPreferences("hina_prefs", Context.MODE_PRIVATE)
                 .edit()
                 .putString("push_stamp", uuid())
                 .apply()
+            HinaWidgetProvider.refreshAll(ctx, clear = true)
+            // Reminders and shared activity can contain the previous account's task titles.
+            ctx.getSystemService(NotificationManager::class.java)?.let { manager ->
+                manager.activeNotifications.filter { it.notification.channelId == "hina" }
+                    .forEach { manager.cancel(it.tag, it.id) }
+            }
+        }
     }
 
     private fun active() = read("active")?.optString("id") ?: "local"
@@ -755,6 +762,7 @@ class Store(private val ctx: Context) {
                 projs.forEach(::restore)
                 if (cur.getString("id") == "local") cur.rows("tasks").forEach(::restore)
                 save(cur.getString("id"), cur)
+                HinaWidgetProvider.refreshAll(ctx)
                 cur
             }
             .also { if (it.optString("id") == "local") rescheduleAll(ctx) }
@@ -918,6 +926,13 @@ class Store(private val ctx: Context) {
             ap to at
         }
 
+    internal suspend fun reorderLocalProjects(ordered: List<JSONObject>): JSONObject =
+        serial.withLock {
+            val state = current()
+            saveLocalOrder(state, ordered) { save("local", it) }
+            state
+        }
+
     suspend fun patchProject(projectId: String, patch: JSONObject): JSONObject =
         network.withLock {
             val s = authorized()
@@ -975,6 +990,7 @@ class Store(private val ctx: Context) {
                     }
                 cur.put("projects", JSONArray(projs)).put("tasks", JSONArray(tasks))
                 save(cur.getString("id"), cur)
+                HinaWidgetProvider.refreshAll(ctx)
                 cur
             }
         }
@@ -1083,6 +1099,7 @@ class Store(private val ctx: Context) {
         original: JSONObject? = null,
         children: List<JSONObject> = emptyList(),
         undo: TaskUndo? = null,
+        notification: Boolean = false,
     ) =
         serial.withLock {
             val s = current()
@@ -1093,7 +1110,9 @@ class Store(private val ctx: Context) {
             var rows = s.rows(list)
             val before = rows.firstOrNull { it["id"] == body["id"] }
             val item =
-                if (undo != null)
+                if (notification)
+                    notificationCompletion(s, profile, before) ?: return@withLock s
+                else if (undo != null)
                     undo.applyTo(profile, checkNotNull(before) { "HTTP 409" })
                 else if (original != null)
                     mergeEditor(original, body, checkNotNull(before) { "HTTP 409" })
@@ -1285,6 +1304,7 @@ class Store(private val ctx: Context) {
                 }
             s.put(list, JSONArray(listOf(item) + added + rows.filter { it["id"] != item["id"] }))
             if (checkpoint) save(profile, s) else saveRows(profile, s, listOf(item), start, true)
+            if (notification) synchronizedProfiles.tryEmit(s)
             HinaWidgetProvider.refreshAll(ctx)
             s
         }
@@ -1918,6 +1938,7 @@ class Store(private val ctx: Context) {
                                 1_000_000 + (it.getInt("id") and 0x0fffffff),
                                 it.getString("actor") + " · " + action,
                                 task.optString("title"),
+                                profile,
                                 task.optString("id"),
                             )
                         }
@@ -1929,7 +1950,7 @@ class Store(private val ctx: Context) {
 
 }
 
-fun notify(ctx: Context, id: Int, title: String, body: String, taskId: String? = null) {
+private fun notify(ctx: Context, id: Int, title: String, body: String, profile: String, taskId: String) {
     val manager = ctx.getSystemService(NotificationManager::class.java)
     if (!manager.areNotificationsEnabled()) return
     manager.createNotificationChannel(
@@ -1950,13 +1971,14 @@ fun notify(ctx: Context, id: Int, title: String, body: String, taskId: String? =
             .setContentIntent(open)
             .setVisibility(Notification.VISIBILITY_SECRET)
             .setAutoCancel(true)
-    if (!taskId.isNullOrBlank()) {
+    if (taskId.isNotBlank()) {
         val completeIntent =
             PendingIntent.getBroadcast(
                 ctx,
                 id,
                 Intent(ctx, NotificationActionReceiver::class.java)
                     .setAction(NotificationActionReceiver.ACTION_COMPLETE)
+                    .putExtra(NotificationActionReceiver.EXTRA_PROFILE, profile)
                     .putExtra(NotificationActionReceiver.EXTRA_TASK_ID, taskId)
                     .putExtra(NotificationActionReceiver.EXTRA_NOTIF_ID, id),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -2104,6 +2126,7 @@ class Reminder(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
                             2_000_000 + (it.getString("id").hashCode() and 0x0fffffff),
                             "Hina",
                             it.getString("title"),
+                            s.getString("id"),
                             it.getString("id"),
                         )
                     }
